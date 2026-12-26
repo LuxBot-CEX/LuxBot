@@ -1,51 +1,159 @@
 from __future__ import annotations
 
-"""Cross-platform terminal line reader with interactive `/` command palette."""
+"""Cross-platform terminal line reader with filterable arrow-key `/` command palette."""
 
 import os
 import sys
-from typing import Callable
+from typing import Callable, Sequence
 
-SlashFn = Callable[[], str]
+SlashItem = tuple[str, str]
+SlashRenderFn = Callable[[Sequence[SlashItem], int, str], str]
 PaletteStateFn = Callable[[bool], None]
 RedrawFn = Callable[[], None]
+
+
+def filter_slash_items(items: Sequence[SlashItem], typed: str) -> list[SlashItem]:
+    """Filter slash commands by prefix first, then substring match."""
+    raw = (typed or "").strip()
+    if not raw.startswith("/"):
+        return []
+    if " " in raw:
+        return []
+    q = raw[1:].lower()
+    if not q:
+        return list(items)
+    prefix: list[SlashItem] = []
+    sub: list[SlashItem] = []
+    for cmd, desc in items:
+        name = cmd.lstrip("/").lower()
+        if name.startswith(q):
+            prefix.append((cmd, desc))
+        elif q in name or q in desc.lower():
+            sub.append((cmd, desc))
+    return prefix if prefix else sub
 
 
 def _ansi_ok() -> bool:
     return bool(sys.stdout.isatty())
 
 
-def _show_palette(prompt: str, palette: str) -> int:
-    text = palette.rstrip("\n")
+def _paint_overlay(
+    prompt: str,
+    typed: str,
+    box_text: str,
+    prev_rows: int,
+    on_hide_redraw: RedrawFn | None,
+) -> int:
+    text = box_text.rstrip("\n")
     lines = text.split("\n") if text else []
     n = len(lines)
-    # Overlay palette directly above the prompt row without pushing screen top off-viewport
+    if prev_rows > n and callable(on_hide_redraw):
+        on_hide_redraw()
     if n > 0:
         sys.stdout.write(f"\r\033[{n}A")
         for line in lines:
             sys.stdout.write("\r\033[2K" + line + "\r\n")
-    sys.stdout.write("\r\033[2K" + prompt + "/")
+    sys.stdout.write("\r\033[2K" + prompt + typed)
     sys.stdout.flush()
     return n
 
 
-def _hide_palette(prompt: str, palette_rows: int, on_redraw: RedrawFn | None = None) -> None:
-    if callable(on_redraw):
-        on_redraw()
-        sys.stdout.write(prompt)
+def _close_overlay(
+    prompt: str,
+    typed: str,
+    prev_rows: int,
+    on_hide_redraw: RedrawFn | None,
+) -> None:
+    if callable(on_hide_redraw):
+        on_hide_redraw()
+        sys.stdout.write(prompt + typed)
         sys.stdout.flush()
         return
     sys.stdout.write("\r\033[2K")
-    for _ in range(max(0, palette_rows)):
+    for _ in range(max(0, prev_rows)):
         sys.stdout.write("\033[1A\033[2K")
-    sys.stdout.write("\r" + prompt)
+    sys.stdout.write("\r" + prompt + typed)
     sys.stdout.flush()
+
+
+class _PaletteController:
+    def __init__(
+        self,
+        *,
+        prompt: str,
+        slash_items: Sequence[SlashItem],
+        render_box_fn: SlashRenderFn | None,
+        on_palette_state: PaletteStateFn | None,
+        on_hide_redraw: RedrawFn | None,
+    ) -> None:
+        self.prompt = prompt
+        self.items = list(slash_items)
+        self.render_box_fn = render_box_fn
+        self.on_palette_state = on_palette_state
+        self.on_hide_redraw = on_hide_redraw
+        self.open = False
+        self.prev_rows = 0
+        self.matches: list[SlashItem] = []
+        self.sel = 0
+
+    def _set_open(self, flag: bool) -> None:
+        if self.open != flag:
+            self.open = flag
+            if self.on_palette_state:
+                self.on_palette_state(flag)
+
+    def sync(self, typed: str, *, reset_sel: bool = True) -> None:
+        if not self.items or not self.render_box_fn or not _ansi_ok():
+            return
+        should_open = typed.startswith("/") and (" " not in typed)
+        if not should_open:
+            if self.open:
+                prev = self.prev_rows
+                self.prev_rows = 0
+                self.matches = []
+                self.sel = 0
+                self._set_open(False)
+                _close_overlay(self.prompt, typed, prev, self.on_hide_redraw)
+            return
+
+        self.matches = filter_slash_items(self.items, typed)
+        if reset_sel or self.sel >= len(self.matches):
+            self.sel = 0
+        self._set_open(True)
+        box = self.render_box_fn(self.matches, self.sel, typed)
+        self.prev_rows = _paint_overlay(
+            self.prompt, typed, box, self.prev_rows, self.on_hide_redraw
+        )
+
+    def move(self, delta: int, typed: str) -> None:
+        if not self.open or not self.matches or not self.render_box_fn:
+            return
+        self.sel = (self.sel + delta) % len(self.matches)
+        box = self.render_box_fn(self.matches, self.sel, typed)
+        self.prev_rows = _paint_overlay(
+            self.prompt, typed, box, self.prev_rows, self.on_hide_redraw
+        )
+
+    def selected_command(self) -> str | None:
+        if self.open and self.matches and 0 <= self.sel < len(self.matches):
+            return self.matches[self.sel][0]
+        return None
+
+    def dismiss(self, typed: str = "") -> None:
+        if self.open:
+            prev = self.prev_rows
+            self.prev_rows = 0
+            self.matches = []
+            self.sel = 0
+            self._set_open(False)
+            _close_overlay(self.prompt, typed, prev, self.on_hide_redraw)
 
 
 def _read_unix(
     prompt: str,
     *,
-    on_slash: SlashFn | None = None,
+    slash_items: Sequence[SlashItem] = (),
+    render_box_fn: SlashRenderFn | None = None,
     on_palette_state: PaletteStateFn | None = None,
     on_hide_redraw: RedrawFn | None = None,
 ) -> str:
@@ -58,8 +166,13 @@ def _read_unix(
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     buf = bytearray()
-    slash_shown = False
-    palette_rows = 0
+    pal = _PaletteController(
+        prompt=prompt,
+        slash_items=slash_items,
+        render_box_fn=render_box_fn,
+        on_palette_state=on_palette_state,
+        on_hide_redraw=on_hide_redraw,
+    )
     try:
         tty.setraw(fd)
         while True:
@@ -70,67 +183,79 @@ def _read_unix(
             if not ch:
                 return ""
             if ch == b"\x1b":
-                if slash_shown and _ansi_ok():
-                    slash_shown = False
-                    if on_palette_state:
-                        on_palette_state(False)
-                    _hide_palette(prompt, palette_rows, on_hide_redraw)
+                seq = b""
+                if select.select([fd], [], [], 0.04)[0]:
+                    seq += os.read(fd, 1)
+                if seq == b"[" and select.select([fd], [], [], 0.04)[0]:
+                    seq += os.read(fd, 1)
+                if seq == b"[A" and pal.open:
+                    pal.move(-1, buf.decode("utf-8", errors="replace"))
+                    continue
+                if seq == b"[B" and pal.open:
+                    pal.move(1, buf.decode("utf-8", errors="replace"))
+                    continue
+                if not seq and pal.open:
                     buf.clear()
-                    palette_rows = 0
+                    pal.dismiss("")
+                continue
+            if ch == b"\t":
+                chosen = pal.selected_command()
+                if chosen:
+                    filled = chosen + " "
+                    buf = bytearray(filled.encode("utf-8"))
+                    pal.dismiss(filled)
                 continue
             if ch in (b"\r", b"\n"):
-                if slash_shown and on_palette_state:
-                    on_palette_state(False)
+                chosen = pal.selected_command()
+                typed = buf.decode("utf-8", errors="replace")
+                pal._set_open(False)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
-                return buf.decode("utf-8", errors="replace")
+                return chosen if chosen else typed
             if ch == b"\x03":
-                if slash_shown and on_palette_state:
-                    on_palette_state(False)
+                pal._set_open(False)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
                 raise KeyboardInterrupt
             if ch == b"\x04":
-                if slash_shown and on_palette_state:
-                    on_palette_state(False)
+                pal._set_open(False)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
                 raise EOFError
             if ch in (b"\x7f", b"\x08"):
                 if not buf:
                     continue
-                buf.pop()
-                sys.stdout.write("\b \b")
-                sys.stdout.flush()
-                if slash_shown and not buf:
-                    slash_shown = False
-                    if on_palette_state:
-                        on_palette_state(False)
-                    if _ansi_ok():
-                        _hide_palette(prompt, palette_rows, on_hide_redraw)
-                    palette_rows = 0
+                # Pop one UTF-8 character safely
+                text = buf.decode("utf-8", errors="replace")[:-1]
+                buf = bytearray(text.encode("utf-8"))
+                if pal.open:
+                    pal.sync(text, reset_sel=True)
+                else:
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
                 continue
             if 32 <= ch[0] < 127:
-                if not buf and ch == b"/" and on_slash and not slash_shown and _ansi_ok():
-                    if on_palette_state:
-                        on_palette_state(True)
-                    palette_rows = _show_palette(prompt, on_slash() or "")
-                    slash_shown = True
-                    buf.extend(ch)
-                    continue
                 buf.extend(ch)
-                sys.stdout.write(ch.decode("ascii"))
-                sys.stdout.flush()
+                text = buf.decode("utf-8", errors="replace")
+                if text.startswith("/"):
+                    was_open = pal.open
+                    pal.sync(text, reset_sel=True)
+                    if not pal.open and not was_open:
+                        sys.stdout.write(ch.decode("ascii"))
+                        sys.stdout.flush()
+                else:
+                    sys.stdout.write(ch.decode("ascii"))
+                    sys.stdout.flush()
     finally:
-        if slash_shown and on_palette_state:
-            on_palette_state(False)
+        pal._set_open(False)
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 def _read_windows(
     prompt: str,
     *,
-    on_slash: SlashFn | None = None,
+    slash_items: Sequence[SlashItem] = (),
+    render_box_fn: SlashRenderFn | None = None,
     on_palette_state: PaletteStateFn | None = None,
     on_hide_redraw: RedrawFn | None = None,
 ) -> str:
@@ -150,70 +275,80 @@ def _read_windows(
 
     sys.stdout.write(prompt)
     sys.stdout.flush()
-    buf = bytearray()
-    slash_shown = False
-    palette_rows = 0
+    buf: list[str] = []
+    pal = _PaletteController(
+        prompt=prompt,
+        slash_items=slash_items,
+        render_box_fn=render_box_fn,
+        on_palette_state=on_palette_state,
+        on_hide_redraw=on_hide_redraw,
+    )
     try:
         while True:
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
-                msvcrt.getwch()
+                code = msvcrt.getwch()
+                if code == "H" and pal.open:  # Up arrow
+                    pal.move(-1, "".join(buf))
+                elif code == "P" and pal.open:  # Down arrow
+                    pal.move(1, "".join(buf))
+                continue
+            if ch == "\t":
+                chosen = pal.selected_command()
+                if chosen:
+                    filled = chosen + " "
+                    buf = list(filled)
+                    pal.dismiss(filled)
                 continue
             if ch in ("\r", "\n"):
-                if slash_shown and on_palette_state:
-                    on_palette_state(False)
+                chosen = pal.selected_command()
+                typed = "".join(buf)
+                pal._set_open(False)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
-                return buf.decode("utf-8", errors="replace")
+                return chosen if chosen else typed
             if ch == "\x03":
-                if slash_shown and on_palette_state:
-                    on_palette_state(False)
+                pal._set_open(False)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
                 raise KeyboardInterrupt
-            if ch == "\x1b" and slash_shown:
-                slash_shown = False
-                if on_palette_state:
-                    on_palette_state(False)
-                if _ansi_ok():
-                    _hide_palette(prompt, palette_rows, on_hide_redraw)
-                buf.clear()
-                palette_rows = 0
+            if ch == "\x1b":
+                if pal.open:
+                    buf.clear()
+                    pal.dismiss("")
                 continue
             if ch == "\x08":
                 if not buf:
                     continue
                 buf.pop()
-                sys.stdout.write("\b \b")
-                sys.stdout.flush()
-                if slash_shown and not buf:
-                    slash_shown = False
-                    if on_palette_state:
-                        on_palette_state(False)
-                    if _ansi_ok():
-                        _hide_palette(prompt, palette_rows, on_hide_redraw)
-                    palette_rows = 0
+                text = "".join(buf)
+                if pal.open:
+                    pal.sync(text, reset_sel=True)
+                else:
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
                 continue
             if ch.isprintable():
-                if not buf and ch == "/" and on_slash and not slash_shown and _ansi_ok():
-                    if on_palette_state:
-                        on_palette_state(True)
-                    palette_rows = _show_palette(prompt, on_slash() or "")
-                    slash_shown = True
-                    buf.extend(b"/")
-                    continue
-                buf.extend(ch.encode("utf-8"))
-                sys.stdout.write(ch)
-                sys.stdout.flush()
+                buf.append(ch)
+                text = "".join(buf)
+                if text.startswith("/"):
+                    was_open = pal.open
+                    pal.sync(text, reset_sel=True)
+                    if not pal.open and not was_open:
+                        sys.stdout.write(ch)
+                        sys.stdout.flush()
+                else:
+                    sys.stdout.write(ch)
+                    sys.stdout.flush()
     finally:
-        if slash_shown and on_palette_state:
-            on_palette_state(False)
+        pal._set_open(False)
 
 
 def read_line(
     prompt: str = "",
     *,
-    on_slash: SlashFn | None = None,
+    slash_items: Sequence[SlashItem] = (),
+    render_box_fn: SlashRenderFn | None = None,
     on_palette_state: PaletteStateFn | None = None,
     on_hide_redraw: RedrawFn | None = None,
 ) -> str:
@@ -223,13 +358,15 @@ def read_line(
         if sys.platform == "win32":
             return _read_windows(
                 prompt,
-                on_slash=on_slash,
+                slash_items=slash_items,
+                render_box_fn=render_box_fn,
                 on_palette_state=on_palette_state,
                 on_hide_redraw=on_hide_redraw,
             ).strip()
         return _read_unix(
             prompt,
-            on_slash=on_slash,
+            slash_items=slash_items,
+            render_box_fn=render_box_fn,
             on_palette_state=on_palette_state,
             on_hide_redraw=on_hide_redraw,
         ).strip()

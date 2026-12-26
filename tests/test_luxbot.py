@@ -299,5 +299,16 @@ class LuxBotStandaloneTests(unittest.TestCase):
                     self.assertNotIn("Exit-Close", txt_vi)
 
 
+    def test_slash_palette_live_filter(self) -> None:
+        from luxbot.cli import SLASH_COMMANDS_VI
+        from luxbot.keys import filter_slash_items
+
+        self.assertEqual(len(filter_slash_items(SLASH_COMMANDS_VI, "/")), len(SLASH_COMMANDS_VI))
+        self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/p")], ["/position"])
+        self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/a")], ["/api", "/arm"])
+        self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/so")], ["/source"])
+        self.assertEqual(filter_slash_items(SLASH_COMMANDS_VI, "/lang vi"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

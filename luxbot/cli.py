@@ -259,11 +259,39 @@ class LuxBotApp:
     def _set_notice(self, kind: str, text: str) -> None:
         self._notice = (kind, text) if text else None
 
-    def _slash_palette(self) -> str:
-        cmds = SLASH_COMMANDS_VI if self.is_vi else SLASH_COMMANDS_EN
-        title = "Bảng lệnh LuxBot" if self.is_vi else "LuxBot Commands"
-        w = min(78, term_width())
-        rows = [f"{BRIGHT_CYAN}{cmd:<11}{RESET} {desc}" for cmd, desc in cmds]
+    def _slash_items(self) -> tuple[tuple[str, str], ...]:
+        return SLASH_COMMANDS_VI if self.is_vi else SLASH_COMMANDS_EN
+
+    def _render_slash_palette(
+        self,
+        items: Any = None,
+        selected_idx: int = 0,
+        typed: str = "/",
+    ) -> str:
+        vi = self.is_vi
+        cmds = list(items) if items is not None else list(self._slash_items())
+        title = "Bảng lệnh LuxBot" if vi else "LuxBot Commands"
+        if typed and len(typed) > 1:
+            title += f" · lọc '{typed}'" if vi else f" · filter '{typed}'"
+        w = min(80, term_width())
+        rows: list[str] = []
+        if not cmds:
+            rows.append(
+                f"  {YELLOW}! {'Không tìm thấy lệnh khớp. Nhấn Backspace để sửa.' if vi else 'No matching command. Press Backspace to edit.'}{RESET}"
+            )
+        else:
+            for i, (cmd, desc) in enumerate(cmds):
+                if i == selected_idx:
+                    rows.append(f"{BRIGHT_CYAN}{BOLD}❯ {cmd:<10}{RESET} {BOLD}{WHITE}{desc}{RESET}")
+                else:
+                    rows.append(f"  {CYAN}{cmd:<10}{RESET} {DIM}{desc}{RESET}")
+        rows.append("")
+        hint = (
+            "↑/↓ chọn · Enter chạy · Tab điền lệnh · Esc đóng"
+            if vi
+            else "↑/↓ select · Enter run · Tab complete · Esc close"
+        )
+        rows.append(f"  {GRAY}{hint}{RESET}")
         return render_box(rows, title=title, width=w, border_color=CYAN)
 
     def _set_palette_state(self, is_open: bool) -> None:
@@ -976,7 +1004,8 @@ class LuxBotApp:
                     self._in_prompt = True
                     line = read_line(
                         prompt_str,
-                        on_slash=self._slash_palette,
+                        slash_items=self._slash_items(),
+                        render_box_fn=self._render_slash_palette,
                         on_palette_state=self._set_palette_state,
                         on_hide_redraw=lambda: self.paint_dashboard(probe_live=False, clear=True),
                     )
@@ -998,7 +1027,7 @@ class LuxBotApp:
                 elif cmd in ("/help", "help", "/"):
                     clear_screen()
                     print()
-                    print(self._slash_palette())
+                    print(self._render_slash_palette(self._slash_items(), 0, "/"))
                     print(f"\n  {DIM}{'Gõ lệnh bên dưới hoặc /status để về màn hình chính.' if self.is_vi else 'Type a command below or /status to return to dashboard.'}{RESET}\n")
                 elif cmd == "/api":
                     self.cmd_api()
