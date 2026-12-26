@@ -25,13 +25,16 @@ def default_config_path() -> Path:
 
 
 def lock_file_permissions(path: Path) -> None:
-    """Restrict config file readability to the current OS user."""
+    """Restrict config file readability to the current OS user (strictly windowless on Windows)."""
     try:
         if sys.platform == "win32":
             username = os.environ.get("USERNAME") or ""
             domain = os.environ.get("USERDOMAIN") or ""
             principal = f"{domain}\\{username}" if domain and username else username
             if principal:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
                 subprocess.run(
                     [
                         "icacls",
@@ -40,8 +43,11 @@ def lock_file_permissions(path: Path) -> None:
                         "/grant:r",
                         f"{principal}:(F)",
                     ],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    startupinfo=si,
+                    creationflags=0x08000000,  # CREATE_NO_WINDOW
                     check=False,
                     timeout=5,
                 )

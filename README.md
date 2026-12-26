@@ -65,7 +65,7 @@ Type `/` inside the terminal prompt to reveal the interactive command palette:
 | `/position` | Configure capital base, SL risk (`%` or `USDT`), leverage (`Max` or `Custom`), `LIMIT IOC` slippage `%`, max positions, and session stops |
 | `/arm` | Arm live/demo order execution |
 | `/disarm` | Pause order execution immediately while keeping signal listeners running |
-| `/bg` | Switch to **24/7 Background Daemon Mode** (safe to close terminal) & toggle OS login auto-start |
+| `/bg` | Toggle **Background Mode** (safe to close terminal window while LuxBot runs 24/7) |
 | `/test` | Dry-run a JSON signal against current sizing and symbol filters without sending an order |
 | `/status` | Refresh exchange balances, open positions, and listener states |
 | `/logs` | View recent execution log lines |

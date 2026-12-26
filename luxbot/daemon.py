@@ -31,15 +31,17 @@ def daemon_cmd_path(data_dir: Path) -> Path:
 
 
 def append_persistent_log(data_dir: Path, line: str) -> None:
-    """Append one timestamped log line to `luxbot.log` with lightweight size rotation."""
+    """Append one timestamped log line to `luxbot.log` with pure in-process I/O (zero subprocesses)."""
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         path = log_file_path(data_dir)
-        is_new = not path.exists()
         with path.open("a", encoding="utf-8", errors="replace") as fh:
             fh.write(line.rstrip("\r\n") + "\n")
-        if is_new:
-            lock_file_permissions(path)
+        if sys.platform != "win32":
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
         try:
             sz = path.stat().st_size
         except OSError:
@@ -51,7 +53,11 @@ def append_persistent_log(data_dir: Path, line: str) -> None:
                 raw = raw[nl + 1 :]
             tmp = path.with_name("luxbot.log.tmp")
             tmp.write_bytes(raw)
-            lock_file_permissions(tmp)
+            if sys.platform != "win32":
+                try:
+                    os.chmod(tmp, 0o600)
+                except Exception:
+                    pass
             tmp.replace(path)
     except Exception:
         pass
@@ -136,12 +142,17 @@ def _terminate_pid(pid: int) -> None:
 
 
 def write_daemon_state(data_dir: Path, state: dict[str, Any]) -> None:
+    """Pure in-process atomic write of non-secret daemon metadata (never spawns subprocesses)."""
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         path = daemon_state_path(data_dir)
         tmp = path.with_name(f"daemon.json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        lock_file_permissions(tmp)
+        if sys.platform != "win32":
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
         tmp.replace(path)
     except Exception:
         pass
@@ -196,7 +207,11 @@ def send_daemon_command(data_dir: Path, action: str) -> bool:
         cmd_p = daemon_cmd_path(data_dir)
         tmp = cmd_p.with_name(f"daemon.cmd.{os.getpid()}.tmp")
         tmp.write_text(json.dumps({"action": action, "ts": time.time()}) + "\n", encoding="utf-8")
-        lock_file_permissions(tmp)
+        if sys.platform != "win32":
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
         tmp.replace(cmd_p)
         return True
     except Exception:
@@ -284,6 +299,10 @@ def start_background_daemon(
             DETACHED_PROCESS = 0x00000008
             CREATE_NEW_PROCESS_GROUP = 0x00000200
             CREATE_NO_WINDOW = 0x08000000
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
             kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
@@ -297,7 +316,6 @@ def start_background_daemon(
             err_fh.close()
         except Exception:
             pass
-        lock_file_permissions(err_log)
 
     deadline = time.time() + max(0.8, float(wait_sec))
     while time.time() < deadline:

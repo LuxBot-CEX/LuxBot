@@ -22,11 +22,9 @@ from luxbot.daemon import (
     clear_daemon_state,
     format_uptime,
     get_daemon_state,
-    is_autostart_enabled,
     pop_daemon_command,
     read_persistent_logs,
     send_daemon_command,
-    set_autostart,
     start_background_daemon,
     stop_background_daemon,
     write_daemon_state,
@@ -94,7 +92,7 @@ SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("/position", "Configure capital, SL risk, leverage & slippage guard"),
     ("/arm", "Enable automatic order execution"),
     ("/disarm", "Pause order execution (keep listeners running)"),
-    ("/bg", "Run LuxBot in background (safe to close terminal) & autostart"),
+    ("/bg", "Toggle background mode (safe to close terminal window)"),
     ("/test", "Dry-run a JSON signal without placing any order"),
     ("/status", "Refresh exchange wallet balances, positions & listeners"),
     ("/logs", "Show full recent execution activity logs"),
@@ -109,7 +107,7 @@ SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
     ("/position", "Cài đặt vốn, rủi ro chạm SL, đòn bẩy & giới hạn trượt giá"),
     ("/arm", "Bật chế độ tự động đặt lệnh lên sàn"),
     ("/disarm", "Tạm dừng đặt lệnh (vẫn giữ kết nối lắng nghe tín hiệu)"),
-    ("/bg", "Chế độ chạy nền (tắt cửa sổ vẫn chạy 24/7) & tự mở cùng máy"),
+    ("/bg", "Bật / tắt chạy nền (để tắt cửa sổ PowerShell vẫn chạy)"),
     ("/test", "Chạy thử gói JSON để kiểm tra khối lượng (không gửi lệnh)"),
     ("/status", "Làm mới số dư ví, vị thế đang mở và trạng thái kết nối"),
     ("/logs", "Xem toàn bộ nhật ký hoạt động chi tiết"),
@@ -1436,7 +1434,7 @@ class LuxBotApp:
         self.paint_dashboard(clear=True)
 
     def cmd_bg(self, arg: str = "") -> str:
-        """Manage background daemon mode & OS autostart. Returns 'exit' when detaching terminal."""
+        """Single, simple background toggle (/bg): ON to close PowerShell safely, OFF to stop daemon."""
         vi = self.is_vi
         sub = arg.strip().lower()
         bg = get_daemon_state(self.data_dir)
@@ -1444,12 +1442,12 @@ class LuxBotApp:
 
         if sub in ("on", "start"):
             self.stop_listeners()
-            ok, pid, _tag = start_background_daemon(self.config_path)
+            ok, pid, err_tag = start_background_daemon(self.config_path)
             if ok:
                 self._exit_banner = self._format_bg_detach_banner(pid)
                 return "exit"
             self.start_listeners()
-            self._set_notice("err", "Không mở được tiến trình chạy nền." if vi else "Failed to launch background daemon.")
+            self._set_notice("err", f"{'Không bật được chạy nền' if vi else 'Failed to start background mode'} ({err_tag}).")
             self.paint_dashboard(clear=True)
             return ""
 
@@ -1457,143 +1455,75 @@ class LuxBotApp:
             was, pid = stop_background_daemon(self.data_dir)
             self._bg_cache = None
             if was:
-                self.start_listeners()
-                self._set_notice("ok", f"{'Đã tắt chạy nền' if vi else 'Stopped background daemon'} (#{pid}) — {'chuyển về cửa sổ này.' if vi else 'running in this window.'}")
-            else:
-                self._set_notice("warn", "LuxBot hiện không chạy nền." if vi else "Background daemon is not running.")
+                self._exit_banner = [
+                    f"  {YELLOW}● {'Đã dừng hẳn tiến trình LuxBot chạy nền' if vi else 'Stopped LuxBot background process'} (PID #{pid}).{RESET}"
+                ]
+                return "exit"
+            self._set_notice("warn", "LuxBot hiện không chạy nền." if vi else "Background mode is not active.")
             self.paint_dashboard(clear=True)
             return ""
-
-        auto_on = is_autostart_enabled()
-        auto_desc = (
-            ("Đang BẬT — bấm để tắt" if auto_on else "Đang TẮT — bấm để tự chạy nền khi mở máy")
-            if vi
-            else ("Currently ON — click to disable" if auto_on else "Currently OFF — click to auto-start on login")
-        )
 
         if bg is None:
             opts = [
                 (
-                    "Bật chạy nền & đóng cửa sổ này" if vi else "Start background mode & close this window",
-                    "Tắt PowerShell / Terminal thì LuxBot vẫn chạy ngầm 24/7" if vi else "Safe to close terminal; LuxBot continues running 24/7",
-                ),
-                (
-                    "Bật chạy nền (vẫn giữ bảng theo dõi này mở)" if vi else "Start background mode (keep dashboard open)",
-                    "Chuyển sang tiến trình ngầm và xem trực tiếp nhật ký tại đây" if vi else "Spawn daemon and monitor live activity here",
-                ),
-                (
-                    "Tự khởi động chạy nền khi mở máy" if vi else "Auto-start in background on OS login",
-                    auto_desc,
+                    "Bật chạy nền (tắt cửa sổ PowerShell vẫn chạy)" if vi else "Enable background mode (safe to close terminal)",
+                    "Chuyển LuxBot sang tiến trình ngầm và thoát cửa sổ này" if vi else "Detach into background process and close this screen",
                 ),
                 ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
             ]
             idx = pick_option(
                 header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /bg{RESET}",
-                header_right=f"{YELLOW}{'Chưa bật chạy nền' if vi else 'Foreground Mode'}{RESET}",
-                prompt_title="Chế độ chạy ngầm nền (Background Daemon)" if vi else "Background Daemon Mode",
+                header_right=f"{YELLOW}{'Chạy nền: Đang tắt' if vi else 'Background: OFF'}{RESET}",
+                prompt_title="Chế độ chạy nền" if vi else "Background Mode",
                 options=opts,
-                hint="↑ / ↓ hoặc 1–4 + Enter · Esc quay lại" if vi else "Arrows or 1–4 + Enter · Esc back",
+                hint="Nhấn Enter để bật chạy nền · Esc để quay lại" if vi else "Press Enter to enable background mode · Esc to cancel",
                 default_index=0,
                 allow_escape=True,
             )
-            if idx < 0 or idx == 3:
+            if idx != 0:
                 self.paint_dashboard(clear=True)
                 return ""
-            if idx in (0, 1):
-                self.stop_listeners()
-                ok, pid, err_tag = start_background_daemon(self.config_path)
-                if not ok:
-                    self.start_listeners()
-                    self._set_notice("err", f"{'Không khởi động được chạy nền' if vi else 'Background launch failed'} ({err_tag}).")
-                    self.paint_dashboard(clear=True)
-                    return ""
-                self._bg_cache = get_daemon_state(self.data_dir)
-                if idx == 0:
-                    self._exit_banner = self._format_bg_detach_banner(pid)
-                    return "exit"
-                self._set_notice(
-                    "ok",
-                    f"{'Đã chuyển sang chạy nền' if vi else 'Switched to background mode'} (PID #{pid}). {'Tắt cửa sổ bất kỳ lúc nào LuxBot vẫn chạy!' if vi else 'Safe to close window anytime!'}",
-                )
+            self.stop_listeners()
+            ok, pid, err_tag = start_background_daemon(self.config_path)
+            if not ok:
+                self.start_listeners()
+                self._set_notice("err", f"{'Không khởi động được chạy nền' if vi else 'Background launch failed'} ({err_tag}).")
                 self.paint_dashboard(clear=True)
                 return ""
-            if idx == 2:
-                ok_a, info_a = set_autostart(not auto_on, self.config_path)
-                if ok_a:
-                    msg_a = (
-                        ("Đã BẬT tự chạy nền khi đăng nhập máy." if not auto_on else "Đã TẮT tự chạy nền khi mở máy.")
-                        if vi
-                        else ("Enabled background auto-start on login." if not auto_on else "Disabled background auto-start on login.")
-                    )
-                    self._set_notice("ok", msg_a)
-                else:
-                    self._set_notice("err", f"Autostart error: {info_a}")
-                self.paint_dashboard(clear=True)
-                return ""
+            self._bg_cache = get_daemon_state(self.data_dir)
+            self._exit_banner = self._format_bg_detach_banner(pid)
+            return "exit"
 
-        # Background daemon IS currently running
+        # Background daemon IS currently running -> simple 1-mode OFF or Keep Running
         pid_bg = int(bg.get("pid") or 0)
         up_bg = format_uptime(bg.get("started_at"), vi=vi)
         opts_on = [
             (
-                "Đóng bảng điều khiển (giữ LuxBot chạy nền)" if vi else "Close dashboard (keep LuxBot running in background)",
-                f"PID #{pid_bg} · {'đã chạy' if vi else 'uptime'} {up_bg}",
+                "Tắt chạy nền (dừng hẳn tiến trình ngầm)" if vi else "Stop background mode (terminate daemon)",
+                f"Đang chạy ngầm PID #{pid_bg} ({up_bg})" if vi else f"Running PID #{pid_bg} (uptime {up_bg})",
             ),
             (
-                "Dừng hẳn LuxBot chạy nền & thoát" if vi else "Stop background LuxBot completely & exit",
-                "Ngắt toàn bộ kết nối nhận tín hiệu và tắt tiến trình ngầm" if vi else "Disconnect all listeners and terminate daemon",
+                "Quay lại (giữ LuxBot tiếp tục chạy nền)" if vi else "Back (keep LuxBot running in background)",
+                "Esc",
             ),
-            (
-                "Tắt chạy nền, chuyển về chạy trên cửa sổ này" if vi else "Switch back to foreground mode in this window",
-                "Dừng tiến trình ngầm và gắn trực tiếp vào cửa sổ hiện tại" if vi else "Stop daemon and run listeners inside this terminal",
-            ),
-            (
-                "Tự khởi động chạy nền khi mở máy" if vi else "Auto-start in background on OS login",
-                auto_desc,
-            ),
-            ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
         ]
         idx_on = pick_option(
             header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /bg{RESET}",
-            header_right=f"{GREEN}● {'Đang chạy nền' if vi else 'Background Active'} #{pid_bg} ({up_bg}){RESET}",
-            prompt_title="Quản lý LuxBot đang chạy nền" if vi else "Manage Active Background Daemon",
+            header_right=f"{GREEN}● {'Đang chạy nền' if vi else 'Background ON'} #{pid_bg} ({up_bg}){RESET}",
+            prompt_title="Chế độ chạy nền" if vi else "Background Mode",
             options=opts_on,
-            hint="↑ / ↓ hoặc 1–5 + Enter · Esc quay lại" if vi else "Arrows or 1–5 + Enter · Esc back",
+            hint="Nhấn Enter để dừng chạy nền · Esc để giữ chạy nền" if vi else "Press Enter to stop background mode · Esc to keep running",
             default_index=0,
             allow_escape=True,
         )
-        if idx_on < 0 or idx_on == 4:
-            self.paint_dashboard(clear=True)
-            return ""
         if idx_on == 0:
-            self._exit_banner = self._format_bg_detach_banner(pid_bg)
-            return "exit"
-        if idx_on == 1:
             stop_background_daemon(self.data_dir)
             self._bg_cache = None
             self._exit_banner = [
-                f"  {YELLOW}● {'Đã dừng hoàn toàn tiến trình LuxBot chạy nền' if vi else 'Stopped LuxBot background daemon'} (PID #{pid_bg}).{RESET}"
+                f"  {YELLOW}● {'Đã dừng hẳn tiến trình LuxBot chạy nền' if vi else 'Stopped LuxBot background process'} (PID #{pid_bg}).{RESET}"
             ]
             return "exit"
-        if idx_on == 2:
-            stop_background_daemon(self.data_dir)
-            self._bg_cache = None
-            self.start_listeners()
-            self._set_notice("ok", "Đã tắt chạy nền và chuyển về chạy tại cửa sổ này." if vi else "Switched back to foreground mode.")
-            self.paint_dashboard(clear=True)
-            return ""
-        if idx_on == 3:
-            ok_a, info_a = set_autostart(not auto_on, self.config_path)
-            if ok_a:
-                msg_a = (
-                    ("Đã BẬT tự chạy nền khi đăng nhập máy." if not auto_on else "Đã TẮT tự chạy nền khi mở máy.")
-                    if vi
-                    else ("Enabled background auto-start on login." if not auto_on else "Disabled background auto-start on login.")
-                )
-                self._set_notice("ok", msg_a)
-            else:
-                self._set_notice("err", f"Autostart error: {info_a}")
-            self.paint_dashboard(clear=True)
+        self.paint_dashboard(clear=True)
         return ""
 
     def _format_bg_detach_banner(self, pid: int) -> list[str]:
