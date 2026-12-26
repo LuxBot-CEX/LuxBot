@@ -245,8 +245,9 @@ def pick_option(
     options: Sequence[tuple[str, str]],
     hint: str = "",
     default_index: int = 0,
+    allow_escape: bool = False,
 ) -> int:
-    """Interactive arrow-key / number-key menu. Returns selected 0-based index."""
+    """Interactive arrow-key / number-key menu. Returns 0-based index, or -1 on Esc if allow_escape."""
     idx = max(0, min(len(options) - 1, int(default_index)))
 
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -306,6 +307,8 @@ def pick_option(
                 return idx
             if ch == "\x03":
                 raise KeyboardInterrupt
+            if ch == "\x1b" and allow_escape:
+                return -1
             if ch.isdigit():
                 v = int(ch) - 1
                 if 0 <= v < len(options):
@@ -340,6 +343,8 @@ def pick_option(
                         idx = (idx - 1) % len(options)
                     elif seq == b"[B":
                         idx = (idx + 1) % len(options)
+                    elif not seq and allow_escape:
+                        return -1
                     continue
                 if ch.isdigit():
                     v = int(ch.decode("ascii")) - 1

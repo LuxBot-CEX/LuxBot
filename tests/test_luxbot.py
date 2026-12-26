@@ -312,6 +312,68 @@ class LuxBotStandaloneTests(unittest.TestCase):
         self.assertEqual(format_secret_mask(5), "•••••  (5)")
         self.assertTrue(format_secret_mask(64).endswith("…  (64)"))
 
+    def test_dual_api_slot_routing_and_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_p = root / "config.json"
+            cfg = load_config(cfg_p)
+            cfg["armed"] = True
+            cfg["limits"]["max_positions"] = 1
+            cfg["sizing"]["capital_source"] = "fixed"
+            cfg["sizing"]["equity"] = 1_000.0
+            cfg["sizing"]["method"] = "risk_pct"
+            cfg["sizing"]["risk_pct"] = 1.0
+            cfg["sizing"]["max_slippage_pct"] = 0.0
+            cfg["source"]["close_on_exit_signal"] = True
+            save_config(cfg, cfg_p)
+
+            ex1 = MockExchange(root, name="slot1", mock_available=2_000.0)
+            ex2 = MockExchange(root, name="slot2", mock_available=2_000.0)
+            eng = ExecutionEngine(
+                cfg,
+                data_dir=root,
+                config_path=cfg_p,
+                slot_exchanges={1: ex1, 2: ex2},
+            )
+
+            # First entry -> routed to API 1 (least-loaded tie -> slot 1)
+            r1 = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_1", "symbol": "BTCUSDT", "side": "LONG", "entry_price": 100000.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["slot"], 1)
+
+            # Second entry while API 1 is at max_positions=1 -> automatically overflows to API 2
+            r2 = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_2", "symbol": "ETHUSDT", "side": "SHORT", "entry_price": 3000.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["slot"], 2)
+
+            # Third entry while both API 1 and API 2 are at max_positions=1 -> skipped cleanly
+            r3 = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_3", "symbol": "SOLUSDT", "side": "LONG", "entry_price": 200.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertFalse(r3["ok"])
+            self.assertEqual(r3.get("reason"), "max_positions_reached")
+
+            # Exit signal for ETHUSDT closes on API 2 while BTCUSDT stays open on API 1
+            ex_res = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "tpsl.hit", "signal_id": "dual_exit_2", "symbol": "ETHUSDT", "side": "SHORT", "outcome": "TP"}
+                )
+            )
+            self.assertTrue(ex_res.get("closed"))
+            self.assertEqual(ex_res.get("slot"), 2)
+            self.assertIn("BTCUSDT", eng._positions)
+            self.assertNotIn("ETHUSDT", eng._positions)
+
 
 if __name__ == "__main__":
     unittest.main()

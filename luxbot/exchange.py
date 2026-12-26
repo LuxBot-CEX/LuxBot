@@ -17,10 +17,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from luxbot.paths import normalize_exchange_slots, slot_has_keys
 from luxbot.symbol_filters import SymbolFilters, parse_symbol_info, snap_order
 
 VENUE_LIVE = "binance_futures"
@@ -1354,14 +1356,128 @@ def build_exchange(cfg: dict[str, Any], data_dir: Path) -> ExchangeAPI:
             name="mock",
             mock_available=float(sizing.get("equity") or 10_000.0),
         )
-    venue = normalize_venue(ex.get("venue"), demo=bool(ex.get("demo")))
+    slots = normalize_exchange_slots(cfg)
+    primary = slots[0] if slot_has_keys(slots[0]) else (slots[1] if slot_has_keys(slots[1]) else slots[0])
+    venue = normalize_venue(primary.get("venue"), demo=bool(ex.get("demo")))
     return BinanceFuturesExchange(
-        api_key=str(ex.get("api_key") or ""),
-        api_secret=str(ex.get("api_secret") or ""),
+        api_key=str(primary.get("api_key") or ""),
+        api_secret=str(primary.get("api_secret") or ""),
         data_dir=data_dir,
         venue=venue,
         base_url=str(ex.get("base_url") or "") or None,
     )
+
+
+def build_slot_exchanges(cfg: dict[str, Any], data_dir: Path) -> dict[int, ExchangeAPI]:
+    """Build exchange adapters keyed by slot number (1 and 2) for all configured slots."""
+    ex = cfg.get("exchange") if isinstance(cfg.get("exchange"), dict) else {}
+    if str(ex.get("adapter") or "binance").lower() == "mock":
+        return {1: build_exchange(cfg, data_dir)}
+    slots = normalize_exchange_slots(cfg)
+    out: dict[int, ExchangeAPI] = {}
+    for idx, slot in enumerate(slots, start=1):
+        if slot_has_keys(slot) and not bool(slot.get("disabled")):
+            out[idx] = BinanceFuturesExchange(
+                api_key=str(slot.get("api_key") or ""),
+                api_secret=str(slot.get("api_secret") or ""),
+                data_dir=data_dir,
+                venue=normalize_venue(slot.get("venue")),
+            )
+    if not out:
+        out[1] = build_exchange(cfg, data_dir)
+    return out
+
+
+def probe_slot_snapshot(
+    slot: dict[str, Any],
+    *,
+    data_dir: Path,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch account health, wallet/available USDT, and open positions in parallel for 1 API slot."""
+    if not slot_has_keys(slot):
+        return {"state": "missing", "detail": "", "wallet": None, "available": None, "margin": None, "open_count": 0, "open_symbols": []}
+    venue = normalize_venue(slot.get("venue"))
+    client = BinanceFuturesExchange(
+        api_key=str(slot.get("api_key") or ""),
+        api_secret=str(slot.get("api_secret") or ""),
+        data_dir=data_dir,
+        venue=venue,
+    )
+
+    def _acc() -> dict[str, Any]:
+        return client._signed_raw(method="GET", path="/fapi/v2/account", params={}, timeout=timeout)
+
+    def _pos() -> dict[str, Any] | None:
+        return client.open_position_snapshot()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_acc = pool.submit(_acc)
+        f_pos = pool.submit(_pos)
+        acc = f_acc.result()
+        snap = f_pos.result()
+
+    if not isinstance(acc, dict) or not acc.get("ok"):
+        err = classify_exchange_error(
+            str(acc.get("error") or "") if isinstance(acc, dict) else "",
+            code=acc.get("code") if isinstance(acc, dict) else None,
+            ip=str(acc.get("ip") or "") if isinstance(acc, dict) else "",
+        )
+        return {"state": "error", "detail": err, "wallet": None, "available": None, "margin": None, "open_count": 0, "open_symbols": []}
+
+    nums = parse_future_account_numbers(acc)
+    return {
+        "state": "ok",
+        "detail": venue_label(venue),
+        "wallet": nums.get("wallet"),
+        "available": nums.get("available"),
+        "margin": nums.get("margin"),
+        "open_count": int(snap.get("count") or 0) if isinstance(snap, dict) else 0,
+        "open_symbols": list(snap.get("symbols") or []) if isinstance(snap, dict) else [],
+    }
+
+
+def probe_all_slots_parallel(
+    cfg: dict[str, Any], *, data_dir: Path, timeout: float = 5.0
+) -> dict[int, dict[str, Any]]:
+    """Probe both API slots concurrently so total wall-clock latency stays under 1 single RTT."""
+    ex = cfg.get("exchange") if isinstance(cfg.get("exchange"), dict) else {}
+    if str(ex.get("adapter") or "binance").lower() == "mock":
+        m = build_exchange(cfg, data_dir)
+        bal = m.get_available_balance(asset="USDT")
+        return {
+            1: {
+                "state": "ok",
+                "detail": "Mock Exchange",
+                "wallet": bal.get("wallet"),
+                "available": bal.get("available"),
+                "margin": bal.get("margin"),
+                "open_count": 0,
+                "open_symbols": [],
+            },
+            2: {"state": "missing", "detail": "", "wallet": None, "available": None, "margin": None, "open_count": 0, "open_symbols": []},
+        }
+    slots = normalize_exchange_slots(cfg)
+    results: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = {
+            idx: pool.submit(probe_slot_snapshot, slot, data_dir=data_dir, timeout=timeout)
+            for idx, slot in enumerate(slots, start=1)
+        }
+        for idx, fut in futs.items():
+            try:
+                results[idx] = fut.result()
+            except Exception as exc:
+                results[idx] = {
+                    "state": "error",
+                    "detail": classify_exchange_error(str(exc)),
+                    "wallet": None,
+                    "available": None,
+                    "margin": None,
+                    "open_count": 0,
+                    "open_symbols": [],
+                }
+    return results
 
 
 def extract_exchange_ip(text: str) -> str:
@@ -1434,13 +1550,14 @@ def probe_exchange_api(
 
 def verify_key_against_venues(
     api_key: str, api_secret: str, chosen_venue: str, *, timeout: float = 5.0
-) -> tuple[bool, str]:
-    """Cross-verify Live vs Demo keys so a Live key cannot be saved in Demo mode or vice versa."""
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Cross-verify Live vs Demo keys and return (ok, detail, initial_snapshot_or_None)."""
     target = normalize_venue(chosen_venue)
-    cfg = {"exchange": {"api_key": api_key, "api_secret": api_secret, "venue": target}}
-    st, detail = probe_exchange_api(cfg, timeout=timeout)
-    if st == "ok":
-        return True, detail
+    tmp_dir = Path(tempfile.gettempdir()) / f"luxbot-probe-{os.getpid()}"
+    slot_try = {"api_key": api_key, "api_secret": api_secret, "venue": target}
+    snap = probe_slot_snapshot(slot_try, data_dir=tmp_dir, timeout=timeout)
+    if snap.get("state") == "ok":
+        return True, str(snap.get("detail") or venue_label(target)), snap
 
     opposite = VENUE_DEMO if target == VENUE_LIVE else VENUE_LIVE
     opp_cfg = {
@@ -1452,9 +1569,11 @@ def verify_key_against_venues(
             return (
                 False,
                 "This key belongs to Binance Futures Demo — please select Demo venue instead of Live.",
+                None,
             )
         return (
             False,
             "This key belongs to Binance Futures Live (real funds) — refusing to attach it to Demo mode.",
+            None,
         )
-    return False, detail
+    return False, str(snap.get("detail") or "Rejected by Binance"), None

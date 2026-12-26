@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Interactive 2-column TUI/CLI, first-run onboarding, self-updater, and headless runner for LuxBot."""
+"""Interactive 2-column TUI/CLI with 2 API slots, instant Esc cancel, and async balance sync."""
 
 import argparse
 import json
@@ -20,12 +20,22 @@ from luxbot.engine import ExecutionEngine
 from luxbot.exchange import (
     VENUE_DEMO,
     VENUE_LIVE,
-    probe_exchange_api,
+    normalize_venue,
+    probe_all_slots_parallel,
     venue_label,
     verify_key_against_venues,
 )
-from luxbot.keys import read_line, read_secret
-from luxbot.paths import default_config_path, load_config, luxbot_home, save_config
+from luxbot.keys import read_line, read_prompt, read_secret
+from luxbot.paths import (
+    clear_exchange_slot,
+    default_config_path,
+    load_config,
+    luxbot_home,
+    normalize_exchange_slots,
+    save_config,
+    set_exchange_slot,
+    slot_has_keys,
+)
 from luxbot.signals import LocalWebhookServer, SignalStreamClient
 from luxbot.sizing import (
     CAPITAL_AVAILABLE,
@@ -64,13 +74,13 @@ GITHUB_ZIP_URL = "https://github.com/LuxBot-CEX/LuxBot/archive/refs/heads/main.z
 WIDE_MIN_WIDTH = 102
 
 SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
-    ("/api", "Connect Binance Futures Live or Demo API keys"),
+    ("/api", "Configure Binance Futures API 1 & API 2 (Live / Demo)"),
     ("/source", "Configure SSE / WebSocket stream or local Webhook"),
     ("/position", "Configure capital, SL risk, leverage & slippage guard"),
     ("/arm", "Enable automatic order execution"),
     ("/disarm", "Pause order execution (keep listeners running)"),
     ("/test", "Dry-run a JSON signal without placing any order"),
-    ("/status", "Refresh exchange wallet balance, positions & listeners"),
+    ("/status", "Refresh exchange wallet balances, positions & listeners"),
     ("/logs", "Show full recent execution activity logs"),
     ("/lang", "Switch interface language (English / Tiếng Việt)"),
     ("/update", "Update LuxBot to the latest release from GitHub"),
@@ -78,7 +88,7 @@ SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
 )
 
 SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
-    ("/api", "Gắn khóa API Binance Futures (Sàn thật hoặc Demo)"),
+    ("/api", "Quản lý khóa API 1 & API 2 Binance Futures (Sàn thật / Demo)"),
     ("/source", "Cài đặt nguồn nhận tín hiệu (Stream SSE/WS hoặc Webhook)"),
     ("/position", "Cài đặt vốn, rủi ro chạm SL, đòn bẩy & giới hạn trượt giá"),
     ("/arm", "Bật chế độ tự động đặt lệnh lên sàn"),
@@ -239,9 +249,12 @@ class LuxBotApp:
         self._interactive = False
         self._in_prompt = False
         self._palette_open = False
-        # (start_row_1based, visible_rows, inner_width) of the Activity box for in-place redraw
         self._activity_geo: tuple[int, int, int] | None = None
-        self._notice: tuple[str, str] | None = None  # (kind: ok|warn|err, text)
+        # (start_row_1based, visible_rows, start_col_1based, inner_width) of right overview panel
+        self._overview_geo: tuple[int, int, int, int] | None = None
+        self._slot_snaps: dict[int, dict[str, Any]] = {}
+        self._syncing_slots = False
+        self._notice: tuple[str, str] | None = None
         self.engine = ExecutionEngine(
             self.cfg,
             data_dir=self.data_dir,
@@ -296,11 +309,13 @@ class LuxBotApp:
     def _set_palette_state(self, is_open: bool) -> None:
         self._palette_open = is_open
 
+    def _any_slot_configured(self) -> bool:
+        return any(slot_has_keys(s) for s in normalize_exchange_slots(self.cfg))
+
     def _build_activity_rows(self, max_rows: int) -> list[str]:
         vi = self.is_vi
-        ex = self.cfg.get("exchange") if isinstance(self.cfg.get("exchange"), dict) else {}
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
-        has_api = bool(str(ex.get("api_key") or "").strip() and str(ex.get("api_secret") or "").strip())
+        has_api = self._any_slot_configured()
         has_source = bool(
             (src.get("stream_enabled") and str(src.get("stream_url") or "").strip())
             or src.get("webhook_enabled")
@@ -315,7 +330,7 @@ class LuxBotApp:
                 return [
                     f"{BOLD}{WHITE}Bắt đầu nhanh (3 bước):{RESET}",
                     "",
-                    f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Gắn khóa API Binance Futures (nên thử Demo trước)",
+                    f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Gắn khóa API 1 / API 2 Binance Futures (nên thử Demo trước)",
                     f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Nối luồng Stream (SSE / WebSocket) hoặc bật Webhook",
                     f"  {BRIGHT_CYAN}3.{RESET} {BOLD}/position{RESET} Chỉnh mức rủi ro SL & đòn bẩy — rồi gõ {BOLD}/arm{RESET}",
                     "",
@@ -324,7 +339,7 @@ class LuxBotApp:
             return [
                 f"{BOLD}{WHITE}Quick Start (3 steps):{RESET}",
                 "",
-                f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Connect Binance Futures Live or Demo API keys",
+                f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Connect API 1 / API 2 Binance Futures (Live or Demo)",
                 f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Connect an SSE / WebSocket stream or local Webhook",
                 f"  {BRIGHT_CYAN}3.{RESET} {BOLD}/position{RESET} Tune SL risk & leverage — then type {BOLD}/arm{RESET}",
                 "",
@@ -350,13 +365,50 @@ class LuxBotApp:
         else:
             rows = rows[-vis_rows:]
 
-        buf = ["\033[s"]  # save cursor at `luxbot ❯ ...`
+        buf = ["\033[s"]
         for idx, row_text in enumerate(rows):
             buf.append(f"\033[{start_row + idx};3H{pad_line(row_text, inner_w)}")
-        buf.append("\033[u")  # restore cursor seamlessly
+        buf.append("\033[u")
         with self._print_lock:
             sys.stdout.write("".join(buf))
             sys.stdout.flush()
+
+    def _repaint_overview_in_place(self) -> None:
+        """Update Right Overview card in-place without clearing screen or interrupting prompt input."""
+        if not self._interactive or not self._in_prompt or self._palette_open or not self._overview_geo:
+            return
+        start_row, vis_rows, start_col, inner_w = self._overview_geo
+        compact = start_col > 4
+        ov_rows = self._build_overview_rows(compact_sidebar=compact)
+        if len(ov_rows) < vis_rows:
+            ov_rows.extend([""] * (vis_rows - len(ov_rows)))
+        else:
+            ov_rows = ov_rows[:vis_rows]
+        buf = ["\033[s"]
+        for idx, row_text in enumerate(ov_rows):
+            buf.append(f"\033[{start_row + idx};{start_col}H{pad_line(row_text, inner_w)}")
+        buf.append("\033[u")
+        with self._print_lock:
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+
+    def refresh_slots_async(self) -> None:
+        """Probe both API slots in parallel in the background so UI never freezes or flashes blank."""
+        if not self._any_slot_configured():
+            self._slot_snaps = {}
+            self._syncing_slots = False
+            return
+        self._syncing_slots = True
+
+        def _worker() -> None:
+            try:
+                snaps = probe_all_slots_parallel(self.cfg, data_dir=self.data_dir, timeout=5.0)
+                self._slot_snaps = snaps
+            finally:
+                self._syncing_slots = False
+            self._repaint_overview_in_place()
+
+        threading.Thread(target=_worker, name="luxbot-slot-sync", daemon=True).start()
 
     def ensure_first_run_language(self) -> None:
         cur = str(self.cfg.get("lang") or "").strip().lower()
@@ -413,61 +465,64 @@ class LuxBotApp:
             self.webhook = None
         self.engine.stop_watchdog()
 
-    def _build_overview_rows(self, *, probe_live: bool, compact_sidebar: bool) -> list[str]:
+    def _build_overview_rows(self, *, compact_sidebar: bool) -> list[str]:
         vi = self.is_vi
-        ex = self.cfg.get("exchange") if isinstance(self.cfg.get("exchange"), dict) else {}
+        slots = normalize_exchange_slots(self.cfg)
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
         sz = SizingConfig.from_dict(self.cfg.get("sizing"))
         lim = Limits.from_dict(self.cfg.get("limits"))
 
-        has_api = bool(str(ex.get("api_key") or "").strip() and str(ex.get("api_secret") or "").strip())
+        has_any_api = any(slot_has_keys(s) for s in slots)
         has_stream = bool(src.get("stream_enabled") and str(src.get("stream_url") or "").strip())
         has_webhook = bool(src.get("webhook_enabled"))
 
-        # ── 1. Exchange ──
-        v_name = venue_label(ex.get("venue"))
-        note = str(ex.get("note") or "").strip()
-        v_full = f"{v_name} · {note}" if note else v_name
+        # ── 1. Exchange (API 1 & API 2) ──
         ex_rows: list[str] = []
-        if not has_api:
+        if not has_any_api:
             if compact_sidebar:
-                ex_rows.append(f"{YELLOW}!{RESET}  {'Chưa gắn khóa sàn' if vi else 'Exchange API not set'}")
+                ex_rows.append(f"{YELLOW}!{RESET}  {'Chưa gắn khóa sàn (API 1 / API 2)' if vi else 'No API keys set (API 1 / API 2)'}")
                 ex_rows.append(f"   {DIM}{'Gõ /api nối Binance Demo / Thật' if vi else 'Type /api for Binance Demo / Live'}{RESET}")
             else:
                 ex_rows.append(
                     f"{YELLOW}!{RESET}  {'Chưa gắn khóa sàn' if vi else 'Exchange API not set'}"
-                    f"  {DIM}→ {'Gõ /api để kết nối Binance Futures (Demo / Thật)' if vi else 'Type /api to connect Binance Futures (Demo / Live)'}{RESET}"
+                    f"  {DIM}→ {'Gõ /api để kết nối API 1 / API 2 Binance Futures' if vi else 'Type /api to connect API 1 / API 2 Binance Futures'}{RESET}"
                 )
         else:
-            masked = _mask_key(str(ex.get("api_key") or ""))
-            if probe_live:
-                st, detail = probe_exchange_api(self.cfg, timeout=5.0)
-                if st == "ok":
-                    ex_rows.append(f"{GREEN}●{RESET}  {BOLD}{WHITE}{v_full}{RESET}")
-                    bal = self.engine.exchange.get_available_balance(asset="USDT")
-                    if bal.get("ok"):
+            for idx, slot in enumerate(slots, start=1):
+                if not slot_has_keys(slot):
+                    ex_rows.append(
+                        f"{GRAY}○  API {idx} · {'Chưa cài (/api thêm)' if vi else 'Not set (/api to add)'}{RESET}"
+                    )
+                    continue
+                is_demo = normalize_venue(slot.get("venue")) == VENUE_DEMO
+                v_short = "Demo" if is_demo else ("Thật" if vi else "Live")
+                note = str(slot.get("note") or "").strip()
+                tag = f"API {idx} · {v_short}" + (f" ({note})" if note else "")
+                snap = self._slot_snaps.get(idx)
+                if snap is None:
+                    sync_lbl = ("đang đồng bộ…" if vi else "syncing…") if self._syncing_slots else _mask_key(str(slot.get("api_key") or ""))
+                    ex_rows.append(f"{YELLOW}…{RESET}  {BOLD}{WHITE}{tag}{RESET}")
+                    ex_rows.append(f"   {DIM}{sync_lbl}{RESET}")
+                elif snap.get("state") == "ok":
+                    cap = f"/{lim.max_positions}" if lim.max_positions > 0 else ""
+                    pos_n = int(snap.get("open_count") or 0)
+                    ex_rows.append(
+                        f"{GREEN}●{RESET}  {BOLD}{WHITE}{tag}{RESET} {GRAY}· {pos_n}{cap} {'vị thế' if vi else 'pos'}{RESET}"
+                    )
+                    w_val = snap.get("wallet")
+                    a_val = snap.get("available")
+                    if w_val is not None and a_val is not None:
                         if vi:
                             ex_rows.append(
-                                f"   Ví {WHITE}{float(bal.get('wallet') or 0):,.2f}{RESET} · Khả dụng {GREEN}{float(bal.get('available') or 0):,.2f} USDT{RESET}"
+                                f"   Ví {WHITE}{float(w_val):,.2f}{RESET} · Khả dụng {GREEN}{float(a_val):,.2f}U{RESET}"
                             )
                         else:
                             ex_rows.append(
-                                f"   Wallet {WHITE}{float(bal.get('wallet') or 0):,.2f}{RESET} · Avail {GREEN}{float(bal.get('available') or 0):,.2f} USDT{RESET}"
+                                f"   Wallet {WHITE}{float(w_val):,.2f}{RESET} · Avail {GREEN}{float(a_val):,.2f}U{RESET}"
                             )
-                    snap_fn = getattr(self.engine.exchange, "open_position_snapshot", None)
-                    snap = snap_fn() if callable(snap_fn) else None
-                    if isinstance(snap, dict):
-                        cap = f"/{lim.max_positions}" if lim.max_positions > 0 else ""
-                        syms = ", ".join(snap.get("symbols") or [])
-                        lbl = "Vị thế mở" if vi else "Positions"
-                        ex_rows.append(
-                            f"   {lbl}: {WHITE}{snap.get('count', 0)}{cap}{RESET}" + (f" ({syms})" if syms else "")
-                        )
                 else:
-                    ex_rows.append(f"{RED}×{RESET}  {BOLD}{v_full}{RESET}")
-                    ex_rows.append(f"   {RED}{detail}{RESET} {GRAY}({masked}){RESET}")
-            else:
-                ex_rows.append(f"{GREEN}●{RESET}  {BOLD}{WHITE}{v_full}{RESET} {GRAY}({masked}){RESET}")
+                    ex_rows.append(f"{RED}×{RESET}  {BOLD}{tag}{RESET}")
+                    ex_rows.append(f"   {RED}{snap.get('detail') or 'Error'}{RESET}")
 
         # ── 2. Signal Sources ──
         src_rows: list[str] = []
@@ -516,7 +571,7 @@ class LuxBotApp:
             risk_desc = f"SL {sz.risk_pct:g}%" if sz.method == RISK_PCT else f"SL {sz.risk_usd:,.1f}U"
             lev_desc = "Tối đa sàn" if sz.leverage_mode == "max" else f"{sz.leverage:g}x"
             slip_desc = f"IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market"
-            pos_cap = f"Tối đa {lim.max_positions} vị thế" if lim.max_positions > 0 else "Không giới hạn"
+            pos_cap = f"{lim.max_positions} vị thế/API" if lim.max_positions > 0 else "Không giới hạn"
             exit_s = "Bật" if src.get("close_on_exit_signal") else "Tắt"
             if compact_sidebar:
                 sz_rows = [
@@ -539,7 +594,7 @@ class LuxBotApp:
             risk_desc = f"SL {sz.risk_pct:g}%" if sz.method == RISK_PCT else f"SL {sz.risk_usd:,.1f}U"
             lev_desc = "Exchange Max" if sz.leverage_mode == "max" else f"{sz.leverage:g}x"
             slip_desc = f"IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market"
-            pos_cap = f"Max {lim.max_positions} pos" if lim.max_positions > 0 else "Unlimited"
+            pos_cap = f"{lim.max_positions} pos/API" if lim.max_positions > 0 else "Unlimited"
             exit_s = "ON" if src.get("close_on_exit_signal") else "OFF"
             if compact_sidebar:
                 sz_rows = [
@@ -568,16 +623,17 @@ class LuxBotApp:
     def render_dashboard_text(
         self,
         *,
-        probe_live: bool = True,
+        probe_live: bool = False,
         width: int | None = None,
         height: int | None = None,
     ) -> str:
+        if probe_live and self._any_slot_configured():
+            self._slot_snaps = probe_all_slots_parallel(self.cfg, data_dir=self.data_dir, timeout=5.0)
         vi = self.is_vi
-        cols, rows = term_size()
+        _cols, rows = term_size()
         w = width if width is not None else term_width()
         h = height if height is not None else rows
 
-        # ── Header Card (rows 1..3) ──
         subtitle = "Trình thực thi Futures cục bộ" if vi else "Local CEX Futures Execution Client"
         head_left = f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}v{__version__}{RESET}  {DIM}·  {subtitle}{RESET}"
         if self.engine.armed:
@@ -590,7 +646,6 @@ class LuxBotApp:
             border_color=CYAN if self.engine.armed else GRAY,
         )
 
-        # Notice / footer takes 2–3 rows at bottom
         footer_rows: list[str] = []
         if self._notice:
             nk, nt = self._notice
@@ -603,15 +658,14 @@ class LuxBotApp:
             else f"  {DIM}Type {RESET}{BRIGHT_CYAN}/{RESET}{DIM} for menu · {RESET}{CYAN}/status{RESET}{DIM} refresh · {RESET}{CYAN}/logs{RESET}{DIM} full logs · {RESET}{CYAN}/lang{RESET}{DIM} lang · {RESET}{CYAN}/quit{RESET}{DIM} exit{RESET}"
         )
         footer_rows.append(hint_line)
-        reserved_bottom = len(footer_rows) + 2  # footer + prompt row + 1 breathing row
+        reserved_bottom = len(footer_rows) + 2
 
         if w >= WIDE_MIN_WIDTH:
-            # ── Wide 2-Column Layout: Left = Recent Activity | Right = System Overview ──
             right_w = min(48, max(42, int(w * 0.41)))
             left_w = w - right_w - 1
 
-            ov_rows = self._build_overview_rows(probe_live=probe_live, compact_sidebar=True)
-            avail_inner = max(len(ov_rows), min(max(12, h - 3 - 2 - reserved_bottom), 22))
+            ov_rows = self._build_overview_rows(compact_sidebar=True)
+            avail_inner = max(len(ov_rows), min(max(13, h - 3 - 2 - reserved_bottom), 22))
             act_rows = self._build_activity_rows(avail_inner)
 
             left_box = render_box_lines(
@@ -631,11 +685,11 @@ class LuxBotApp:
                 border_color=CYAN if self.engine.armed else GRAY,
             )
             body_lines = join_columns(left_box, right_box, gap=" ")
-            # Header = rows 1..3, split top border = row 4, first inner row = row 5
             self._activity_geo = (5, avail_inner, left_w - 4)
+            # Right card content starts at col: left_w + 1 (gap) + 2 ("│ ") + 1 (1-based) = left_w + 4
+            self._overview_geo = (5, avail_inner, left_w + 4, right_w - 4)
         else:
-            # ── Narrow Stacked Layout: Pinned Overview top + Fixed-height Activity bottom ──
-            ov_rows = self._build_overview_rows(probe_live=probe_live, compact_sidebar=False)
+            ov_rows = self._build_overview_rows(compact_sidebar=False)
             ov_box = render_box_lines(
                 ov_rows,
                 title="Tổng quan trạng thái" if vi else "System Overview",
@@ -654,23 +708,23 @@ class LuxBotApp:
                 border_color=GRAY,
             )
             body_lines = [*ov_box, *act_box]
-            act_start_row = len(head_lines) + len(ov_box) + 2  # +1 for top border, +1 for 1-based
+            act_start_row = len(head_lines) + len(ov_box) + 2
             self._activity_geo = (act_start_row, act_inner, w - 4)
+            self._overview_geo = (len(head_lines) + 2, len(ov_rows), 3, w - 4)
 
         return "\n".join([*head_lines, *body_lines, *footer_rows])
 
-    def paint_dashboard(self, *, probe_live: bool = True, clear: bool = True) -> None:
+    def paint_dashboard(self, *, refresh_bg: bool = False, clear: bool = True) -> None:
+        """Render dashboard immediately with ZERO blank-screen wait; optionally sync balances in background."""
+        frame = self.render_dashboard_text(probe_live=False)
         with self._print_lock:
             if clear:
                 clear_screen()
-            sys.stdout.write(self.render_dashboard_text(probe_live=probe_live) + "\n")
+            sys.stdout.write(frame + "\n")
             sys.stdout.flush()
             self._notice = None
-
-    def _prompt(self, label: str, default: str = "") -> str:
-        suffix = f" [{default}]" if default != "" else ""
-        val = input(f"  {label}{suffix}: ").strip()
-        return val if val != "" else default
+        if refresh_bg:
+            self.refresh_slots_async()
 
     def cmd_lang(self, arg: str = "") -> None:
         choice = arg.strip().lower()
@@ -683,80 +737,176 @@ class LuxBotApp:
                     ("Tiếng Việt", "Giao diện & hướng dẫn bằng tiếng Việt"),
                     ("English", "English terminal interface & prompts"),
                 ],
-                hint="↑ / ↓ hoặc bấm 1 / 2 + Enter",
+                hint="↑ / ↓ hoặc bấm 1 / 2 + Enter · Esc quay lại",
                 default_index=0 if self.is_vi else 1,
+                allow_escape=True,
             )
+            if idx < 0:
+                self.paint_dashboard(clear=True)
+                return
             choice = "vi" if idx == 0 else "en"
         self.cfg["lang"] = choice
         save_config(self.cfg, self.config_path)
         self._set_notice("ok", "Đã chuyển ngôn ngữ sang Tiếng Việt." if choice == "vi" else "Interface language switched to English.")
-        self.paint_dashboard(probe_live=False, clear=True)
+        self.paint_dashboard(clear=True)
+
+    def _slot_menu_desc(self, slot_num: int, slot: dict[str, Any]) -> str:
+        vi = self.is_vi
+        if not slot_has_keys(slot):
+            return "Chưa cài đặt" if vi else "Not configured"
+        v_name = venue_label(slot.get("venue"))
+        note = str(slot.get("note") or "").strip()
+        snap = self._slot_snaps.get(slot_num)
+        extra = ""
+        if snap and snap.get("state") == "ok" and snap.get("wallet") is not None:
+            extra = f" · {float(snap['wallet']):,.0f} USDT"
+        return f"{v_name}" + (f" ({note})" if note else "") + extra
 
     def cmd_api(self) -> None:
         vi = self.is_vi
-        ex = dict(self.cfg.get("exchange") or {})
-        cur_venue = str(ex.get("venue") or VENUE_DEMO)
-        idx = pick_option(
+        slots = normalize_exchange_slots(self.cfg)
+        has_any = any(slot_has_keys(s) for s in slots)
+
+        menu_opts: list[tuple[str, str]] = [
+            ("API 1 (Chính)" if vi else "API 1 (Primary)", self._slot_menu_desc(1, slots[0])),
+            ("API 2 (Tần suất cao / Dự phòng)" if vi else "API 2 (High-frequency / Overflow)", self._slot_menu_desc(2, slots[1])),
+        ]
+        if has_any:
+            menu_opts.append(("Xóa khóa API 1 / API 2" if vi else "Remove API 1 / API 2 key", ""))
+        menu_opts.append(("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"))
+
+        pick = pick_option(
             header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /api{RESET}",
-            header_right=f"{GRAY}{'Kết nối Binance Futures' if vi else 'Binance Futures API'}{RESET}",
-            prompt_title="Chọn môi trường sàn giao dịch" if vi else "Select Binance Futures environment",
+            header_right=f"{GRAY}{'Hỗ trợ 2 khóa API song song' if vi else 'Dual API Slot Support'}{RESET}",
+            prompt_title="Chọn khe khóa API Binance Futures" if vi else "Select Binance Futures API Slot",
+            options=menu_opts,
+            hint="↑ / ↓ hoặc bấm số + Enter · Esc để quay lại màn hình chính" if vi else "Arrows or number + Enter · Esc to return",
+            default_index=0,
+            allow_escape=True,
+        )
+        if pick < 0 or pick == len(menu_opts) - 1:
+            self.paint_dashboard(clear=True)
+            return
+
+        if has_any and pick == 2:
+            rm_pick = pick_option(
+                header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /api{RESET}",
+                header_right=f"{GRAY}{'Xóa khóa API' if vi else 'Remove API Key'}{RESET}",
+                prompt_title="Chọn khe API muốn xóa" if vi else "Select API slot to clear",
+                options=[
+                    ("Xóa API 1" if vi else "Clear API 1", self._slot_menu_desc(1, slots[0])),
+                    ("Xóa API 2" if vi else "Clear API 2", self._slot_menu_desc(2, slots[1])),
+                    ("Quay lại" if vi else "Cancel", "Esc"),
+                ],
+                hint="↑ / ↓ + Enter · Esc để hủy" if vi else "Arrows + Enter · Esc to cancel",
+                allow_escape=True,
+            )
+            if rm_pick in (0, 1):
+                sn = rm_pick + 1
+                clear_exchange_slot(self.cfg, sn)
+                save_config(self.cfg, self.config_path)
+                self._slot_snaps.pop(sn, None)
+                self.engine.reload_exchange()
+                self._set_notice("ok", f"{'Đã xóa khóa' if vi else 'Cleared'} API {sn}.")
+            self.paint_dashboard(clear=True)
+            return
+
+        slot_num = pick + 1
+        cur_slot = slots[slot_num - 1]
+        cur_venue = str(cur_slot.get("venue") or VENUE_DEMO)
+        v_idx = pick_option(
+            header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /api · API {slot_num}{RESET}",
+            header_right=f"{GRAY}{'Chọn môi trường sàn' if vi else 'Select Venue'}{RESET}",
+            prompt_title=f"{'Chọn môi trường cho' if vi else 'Select environment for'} API {slot_num}",
             options=[
                 ("Binance Futures Demo", "Tài khoản thử nghiệm — demo-fapi.binance.com" if vi else "Paper funds — demo-fapi.binance.com"),
                 ("Binance Futures Live", "Tài khoản tiền thật — fapi.binance.com" if vi else "Real funds — fapi.binance.com"),
-                ("Quay lại màn hình chính" if vi else "Back to dashboard", ""),
+                ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
             ],
-            hint="↑ / ↓ hoặc bấm 1–3 + Enter" if vi else "Arrows or 1–3 + Enter",
+            hint="↑ / ↓ hoặc 1–3 + Enter · Esc quay lại" if vi else "Arrows or 1–3 + Enter · Esc back",
             default_index=0 if cur_venue == VENUE_DEMO else 1,
+            allow_escape=True,
         )
-        if idx == 2:
-            self.paint_dashboard(probe_live=False, clear=True)
+        if v_idx < 0 or v_idx == 2:
+            self.paint_dashboard(clear=True)
             return
-        venue = VENUE_DEMO if idx == 0 else VENUE_LIVE
+        venue = VENUE_DEMO if v_idx == 0 else VENUE_LIVE
 
         clear_screen()
-        w = min(74, term_width())
+        w = min(76, term_width())
         print()
         print(
             render_box(
                 [
-                    f"{BOLD}{WHITE}{venue_label(venue)}{RESET}",
-                    f"{DIM}{'Khóa API chỉ lưu cục bộ trên máy bạn (không gửi đi đâu ngoài Binance).' if vi else 'Keys stay strictly on this machine and only sign requests to Binance.'}{RESET}",
+                    f"{BOLD}{WHITE}API {slot_num} · {venue_label(venue)}{RESET}",
+                    f"{DIM}{'Khóa API chỉ lưu cục bộ trên máy bạn. Nhấn Esc bất kỳ lúc nào để quay lại.' if vi else 'Keys stay strictly on this machine. Press Esc anytime to return.'}{RESET}",
                 ],
-                title="Nhập khóa API" if vi else "Enter API Credentials",
+                title=f"{'Nhập khóa' if vi else 'Enter Credentials'} API {slot_num}",
                 width=w,
                 border_color=CYAN,
             )
         )
         print()
-        note = self._prompt("Ghi chú tài khoản (tùy chọn)" if vi else "Account label (optional)", str(ex.get("note") or ""))
-        api_key = self._prompt("API Key", "").strip()
-        if not api_key:
-            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
-            self.paint_dashboard(probe_live=False, clear=True)
-            return
-        api_secret = read_secret("  API Secret (dán Ctrl+V · hiện •••): " if vi else "  API Secret (Ctrl+V · masked •••): ").strip()
-        if not api_secret:
-            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
-            self.paint_dashboard(probe_live=False, clear=True)
+
+        note = read_prompt(
+            "Ghi chú tài khoản (tùy chọn)" if vi else "Account label (optional)",
+            default=str(cur_slot.get("note") or ""),
+        )
+        if note is None:
+            self._set_notice("warn", "Đã quay lại màn hình chính." if vi else "Returned to dashboard.")
+            self.paint_dashboard(clear=True)
             return
 
-        print(f"\n  {DIM}{'Đang kiểm tra khóa trực tiếp với Binance (đối chiếu Live/Demo)...' if vi else 'Verifying credentials with Binance (Live/Demo cross-check)...'}{RESET}")
-        ok, detail = verify_key_against_venues(api_key, api_secret, venue)
+        api_key = read_prompt("API Key (dán Ctrl+V)" if vi else "API Key (Ctrl+V)")
+        if api_key is None or not api_key.strip():
+            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
+            self.paint_dashboard(clear=True)
+            return
+        api_key = api_key.strip()
+
+        # Prevent duplicate API key across API 1 & API 2
+        other_slot = slots[1 if slot_num == 1 else 0]
+        if slot_has_keys(other_slot) and str(other_slot.get("api_key") or "").strip() == api_key:
+            self._set_notice(
+                "err",
+                f"{'Khóa API này đã gắn ở' if vi else 'This API key is already used in'} API {2 if slot_num == 1 else 1} — {'hãy dùng khóa tài khoản phụ khác.' if vi else 'use a distinct account key.'}",
+            )
+            self.paint_dashboard(clear=True)
+            return
+
+        api_secret = read_secret(
+            "  API Secret (dán Ctrl+V · hiện ••• · Esc hủy): "
+            if vi
+            else "  API Secret (Ctrl+V · masked ••• · Esc cancel): "
+        )
+        if api_secret is None or not api_secret.strip():
+            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
+            self.paint_dashboard(clear=True)
+            return
+        api_secret = api_secret.strip()
+
+        print(f"\n  {CYAN}{'… Đang xác thực khóa & tải số dư trực tiếp từ Binance…' if vi else '… Verifying key & loading balance directly from Binance…'}{RESET}")
+        ok, detail, snap = verify_key_against_venues(api_key, api_secret, venue)
         if not ok:
-            self._set_notice("err", f"{'Xác thực thất bại' if vi else 'Verification failed'}: {detail}")
-            self.paint_dashboard(probe_live=False, clear=True)
+            self._set_notice("err", f"API {slot_num} · {'Xác thực thất bại' if vi else 'Verification failed'}: {detail}")
+            self.paint_dashboard(clear=True)
             return
 
-        ex["adapter"] = "binance"
-        ex["venue"] = venue
-        ex["api_key"] = api_key
-        ex["api_secret"] = api_secret
-        ex["note"] = note[:60]
-        self.cfg["exchange"] = ex
+        set_exchange_slot(
+            self.cfg,
+            slot_num,
+            venue=venue,
+            api_key=api_key,
+            api_secret=api_secret,
+            note=note[:60],
+        )
         save_config(self.cfg, self.config_path)
+        if snap is not None:
+            self._slot_snaps[slot_num] = snap
         self.engine.reload_exchange()
-        self._set_notice("ok", f"{'Đã lưu & kết nối thành công' if vi else 'Saved & verified'}: {detail}")
-        self.paint_dashboard(probe_live=True, clear=True)
+        self._set_notice("ok", f"API {slot_num} · {'Đã lưu & kết nối thành công' if vi else 'Saved & verified'} ({detail}).")
+        # Instant zero-blank-screen transition using the snapshot just returned by verify_key_against_venues!
+        self.paint_dashboard(refresh_bg=False, clear=True)
 
     def cmd_source(self) -> None:
         vi = self.is_vi
@@ -770,13 +920,14 @@ class LuxBotApp:
                 ("Máy chủ Webhook cục bộ (HTTP POST)" if vi else "Local HTTP Webhook Server", "Mở cổng cục bộ nhận gói JSON POST" if vi else "Listen locally on /webhook with HMAC/Bearer"),
                 ("Bật cả Stream + Webhook" if vi else "Enable both Stream & Webhook", "Chạy song song & tự lọc trùng signal_id" if vi else "Dual transport with automatic deduplication"),
                 ("Tắt tất cả nguồn nhận" if vi else "Disable all sources", ""),
-                ("Quay lại màn hình chính" if vi else "Back to dashboard", ""),
+                ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
             ],
-            hint="↑ / ↓ hoặc bấm 1–5 + Enter" if vi else "Arrows or 1–5 + Enter",
+            hint="↑ / ↓ hoặc bấm 1–5 + Enter · Esc quay lại" if vi else "Arrows or 1–5 + Enter · Esc back",
             default_index=0,
+            allow_escape=True,
         )
-        if idx == 4:
-            self.paint_dashboard(probe_live=False, clear=True)
+        if idx < 0 or idx == 4:
+            self.paint_dashboard(clear=True)
             return
 
         if idx == 3:
@@ -786,19 +937,19 @@ class LuxBotApp:
             save_config(self.cfg, self.config_path)
             self.start_listeners()
             self._set_notice("ok", "Đã tắt các nguồn nhận tín hiệu." if vi else "All signal sources disabled.")
-            self.paint_dashboard(probe_live=False, clear=True)
+            self.paint_dashboard(clear=True)
             return
 
         use_stream = idx in (0, 2)
         use_wh = idx in (1, 2)
         clear_screen()
-        w = min(74, term_width())
+        w = min(76, term_width())
         print()
         print(
             render_box(
                 [
                     f"{BOLD}{WHITE}{'Thiết lập thông số kết nối' if vi else 'Configure Signal Connection'}{RESET}",
-                    f"{DIM}{'Nhấn Enter để giữ giá trị hiện tại trong ngoặc vuông [ ].' if vi else 'Press Enter to keep existing values shown in [ ].'}{RESET}",
+                    f"{DIM}{'Nhấn Enter giữ giá trị [ ] · Nhấn Esc bất kỳ lúc nào để quay lại.' if vi else 'Press Enter to keep [ ] · Press Esc anytime to return.'}{RESET}",
                 ],
                 title="Nguồn tín hiệu (/source)" if vi else "Signal Source (/source)",
                 width=w,
@@ -809,68 +960,90 @@ class LuxBotApp:
 
         src["stream_enabled"] = use_stream
         if use_stream:
-            src["stream_url"] = self._prompt(
+            s_url = read_prompt(
                 "URL luồng tín hiệu (SSE https://... hoặc WS wss://...)" if vi else "Stream URL (SSE https://... or WS wss://...)",
-                str(src.get("stream_url") or ""),
+                default=str(src.get("stream_url") or ""),
             )
+            if s_url is None:
+                self.paint_dashboard(clear=True)
+                return
+            src["stream_url"] = s_url
             masked_tok = _mask_key(str(src.get("stream_api_key") or ""), empty_label="chưa cài" if vi else "not set")
             new_tok = read_secret(
-                f"  API Key / Bearer Token (Enter giữ [{masked_tok}]): "
+                f"  API Key / Bearer Token (Enter giữ [{masked_tok}] · Esc hủy): "
                 if vi
-                else f"  API Key / Bearer Token (Enter to keep [{masked_tok}]): "
-            ).strip()
+                else f"  API Key / Bearer Token (Enter keep [{masked_tok}] · Esc cancel): "
+            )
+            if new_tok is None:
+                self.paint_dashboard(clear=True)
+                return
             if new_tok:
                 src["stream_api_key"] = new_tok
 
         src["webhook_enabled"] = use_wh
         if use_wh:
-            src["webhook_host"] = self._prompt(
+            wh_host = read_prompt(
                 "Địa chỉ bind (mặc định 127.0.0.1)" if vi else "Bind host",
-                str(src.get("webhook_host") or "127.0.0.1"),
+                default=str(src.get("webhook_host") or "127.0.0.1"),
             )
+            if wh_host is None:
+                self.paint_dashboard(clear=True)
+                return
+            src["webhook_host"] = wh_host
+            wh_port = read_prompt(
+                "Cổng lắng nghe (port)" if vi else "Bind port",
+                default=str(src.get("webhook_port") or 8788),
+            )
+            if wh_port is None:
+                self.paint_dashboard(clear=True)
+                return
             try:
-                src["webhook_port"] = int(
-                    self._prompt("Cổng lắng nghe (port)" if vi else "Bind port", str(src.get("webhook_port") or 8788))
-                )
+                src["webhook_port"] = int(wh_port)
             except ValueError:
                 src["webhook_port"] = 8788
             masked_wh = _mask_key(str(src.get("webhook_secret") or ""), empty_label="không khóa" if vi else "none")
             wh_sec = read_secret(
-                f"  Secret HMAC/Bearer (Enter giữ [{masked_wh}], '-' để bỏ): "
+                f"  Secret HMAC/Bearer (Enter giữ [{masked_wh}], '-' để bỏ · Esc hủy): "
                 if vi
-                else f"  Webhook HMAC/Bearer Secret (Enter to keep [{masked_wh}], '-' to clear): "
-            ).strip()
+                else f"  Webhook HMAC/Bearer Secret (Enter keep [{masked_wh}], '-' clear · Esc cancel): "
+            )
+            if wh_sec is None:
+                self.paint_dashboard(clear=True)
+                return
             if wh_sec == "-":
                 src["webhook_secret"] = ""
             elif wh_sec:
                 src["webhook_secret"] = wh_sec
 
-        en_exit = self._prompt(
+        en_exit = read_prompt(
             "Tự đóng vị thế khi nhận tín hiệu thoát (tpsl.hit / close)? (y/n)"
             if vi
             else "Close open position on external exit/tpsl.hit signal? (y/n)",
-            "y" if src.get("close_on_exit_signal") else "n",
-        ).lower()
-        src["close_on_exit_signal"] = en_exit.startswith("y")
+            default="y" if src.get("close_on_exit_signal") else "n",
+        )
+        if en_exit is None:
+            self.paint_dashboard(clear=True)
+            return
+        src["close_on_exit_signal"] = en_exit.lower().startswith("y")
 
         self.cfg["source"] = src
         save_config(self.cfg, self.config_path)
         self.start_listeners()
         self._set_notice("ok", "Đã lưu và khởi động lại bộ nhận tín hiệu." if vi else "Signal sources saved and started.")
-        self.paint_dashboard(probe_live=False, clear=True)
+        self.paint_dashboard(clear=True)
 
     def cmd_position(self) -> None:
         vi = self.is_vi
         sz = SizingConfig.from_dict(self.cfg.get("sizing"))
         lim = Limits.from_dict(self.cfg.get("limits"))
         clear_screen()
-        w = min(74, term_width())
+        w = min(76, term_width())
         print()
         print(
             render_box(
                 [
                     f"{BOLD}{WHITE}{'Cấu hình Khối lượng & Quản trị rủi ro' if vi else 'Position Sizing & Risk Guards'}{RESET}",
-                    f"{DIM}{'Nhấn Enter để giữ nguyên giá trị đang chọn trong ngoặc vuông [ ].' if vi else 'Press Enter to keep current values shown in [ ].'}{RESET}",
+                    f"{DIM}{'Nhấn Enter giữ giá trị [ ] · Nhấn Esc bất kỳ lúc nào để quay lại.' if vi else 'Press Enter to keep [ ] · Press Esc anytime to return.'}{RESET}",
                 ],
                 title="Vị thế (/position)" if vi else "Position (/position)",
                 width=w,
@@ -879,92 +1052,137 @@ class LuxBotApp:
         )
         print()
 
-        cap_choice = self._prompt(
+        cap_choice = read_prompt(
             "Nguồn vốn: 1) % Số dư khả dụng  2) Vốn cố định USDT"
             if vi
             else "Capital base: 1) Live Available %  2) Fixed USDT",
-            "1" if sz.capital_source == CAPITAL_AVAILABLE else "2",
+            default="1" if sz.capital_source == CAPITAL_AVAILABLE else "2",
         )
+        if cap_choice is None:
+            self.paint_dashboard(clear=True)
+            return
         if cap_choice == "2":
             sz.capital_source = CAPITAL_FIXED
-            sz.equity = max(1.0, float(self._prompt("Vốn cố định (USDT)" if vi else "Fixed capital (USDT)", f"{sz.equity:g}")))
+            v = read_prompt("Vốn cố định (USDT)" if vi else "Fixed capital (USDT)", default=f"{sz.equity:g}")
+            if v is None:
+                self.paint_dashboard(clear=True)
+                return
+            sz.equity = max(1.0, float(v))
         else:
             sz.capital_source = CAPITAL_AVAILABLE
-            sz.avail_pct = max(
-                1.0,
-                min(100.0, float(self._prompt("% Số dư khả dụng phân bổ (1-100)" if vi else "Percent of available USDT (1-100)", f"{sz.avail_pct:g}"))),
-            )
+            v = read_prompt("% Số dư khả dụng phân bổ (1-100)" if vi else "Percent of available USDT (1-100)", default=f"{sz.avail_pct:g}")
+            if v is None:
+                self.paint_dashboard(clear=True)
+                return
+            sz.avail_pct = max(1.0, min(100.0, float(v)))
 
-        m_choice = self._prompt(
+        m_choice = read_prompt(
             "Rủi ro chạm SL: 1) % vốn  2) Số USDT cố định"
             if vi
             else "SL Risk mode: 1) % of capital  2) Fixed USDT",
-            "1" if sz.method == RISK_PCT else "2",
+            default="1" if sz.method == RISK_PCT else "2",
         )
+        if m_choice is None:
+            self.paint_dashboard(clear=True)
+            return
         if m_choice == "2":
             sz.method = RISK_USD
-            sz.risk_usd = max(0.1, float(self._prompt("Mức lỗ tại SL (USDT)" if vi else "Loss at SL (USDT)", f"{sz.risk_usd:g}")))
+            v = read_prompt("Mức lỗ tại SL (USDT)" if vi else "Loss at SL (USDT)", default=f"{sz.risk_usd:g}")
+            if v is None:
+                self.paint_dashboard(clear=True)
+                return
+            sz.risk_usd = max(0.1, float(v))
         else:
             sz.method = RISK_PCT
-            sz.risk_pct = max(0.05, float(self._prompt("Mức lỗ tại SL (%)" if vi else "Loss at SL (%)", f"{sz.risk_pct:g}")))
+            v = read_prompt("Mức lỗ tại SL (%)" if vi else "Loss at SL (%)", default=f"{sz.risk_pct:g}")
+            if v is None:
+                self.paint_dashboard(clear=True)
+                return
+            sz.risk_pct = max(0.05, float(v))
 
-        lev_choice = self._prompt(
+        lev_choice = read_prompt(
             "Đòn bẩy: 1) Tối đa theo mã trên sàn  2) Cố định tùy chỉnh"
             if vi
             else "Leverage: 1) Exchange max per symbol  2) Custom fixed",
-            "1" if sz.leverage_mode == "max" else "2",
+            default="1" if sz.leverage_mode == "max" else "2",
         )
+        if lev_choice is None:
+            self.paint_dashboard(clear=True)
+            return
         if lev_choice == "2":
             sz.leverage_mode = "custom"
-            sz.leverage = max(1.0, min(125.0, float(self._prompt("Đòn bẩy cố định (1-125)" if vi else "Custom leverage (1-125)", f"{sz.leverage:g}"))))
+            v = read_prompt("Đòn bẩy cố định (1-125)" if vi else "Custom leverage (1-125)", default=f"{sz.leverage:g}")
+            if v is None:
+                self.paint_dashboard(clear=True)
+                return
+            sz.leverage = max(1.0, min(125.0, float(v)))
         else:
             sz.leverage_mode = "max"
 
-        sz.max_slippage_pct = max(
-            0.0,
-            min(
-                20.0,
-                float(
-                    self._prompt(
-                        "Giới hạn trượt giá vào lệnh % qua LIMIT IOC (0 = tắt)"
-                        if vi
-                        else "Max entry slippage % via LIMIT IOC (0 = off)",
-                        f"{sz.max_slippage_pct:g}",
-                    )
-                ),
-            ),
+        v_slip = read_prompt(
+            "Giới hạn trượt giá vào lệnh % qua LIMIT IOC (0 = tắt)"
+            if vi
+            else "Max entry slippage % via LIMIT IOC (0 = off)",
+            default=f"{sz.max_slippage_pct:g}",
         )
-        lim.max_positions = max(
-            0, int(self._prompt("Số vị thế mở đồng thời tối đa (0 = không giới hạn)" if vi else "Max open positions (0 = unlimited)", str(lim.max_positions)))
+        if v_slip is None:
+            self.paint_dashboard(clear=True)
+            return
+        sz.max_slippage_pct = max(0.0, min(20.0, float(v_slip)))
+
+        v_maxp = read_prompt(
+            "Số vị thế mở tối đa trên mỗi API (0 = không giới hạn)"
+            if vi
+            else "Max open positions per API slot (0 = unlimited)",
+            default=str(lim.max_positions),
         )
-        lim.session_loss_usd = max(
-            0.0, float(self._prompt("Tự dừng khi lỗ phiên chạm USDT (0 = tắt)" if vi else "Session loss stop USDT (0 = off)", f"{lim.session_loss_usd:g}"))
+        if v_maxp is None:
+            self.paint_dashboard(clear=True)
+            return
+        lim.max_positions = max(0, int(v_maxp))
+
+        v_loss = read_prompt(
+            "Tự dừng khi lỗ phiên chạm USDT (0 = tắt)" if vi else "Session loss stop USDT (0 = off)",
+            default=f"{lim.session_loss_usd:g}",
         )
-        lim.session_profit_usd = max(
-            0.0, float(self._prompt("Tự dừng khi lời phiên chạm USDT (0 = tắt)" if vi else "Session profit stop USDT (0 = off)", f"{lim.session_profit_usd:g}"))
+        if v_loss is None:
+            self.paint_dashboard(clear=True)
+            return
+        lim.session_loss_usd = max(0.0, float(v_loss))
+
+        v_prof = read_prompt(
+            "Tự dừng khi lời phiên chạm USDT (0 = tắt)" if vi else "Session profit stop USDT (0 = off)",
+            default=f"{lim.session_profit_usd:g}",
         )
+        if v_prof is None:
+            self.paint_dashboard(clear=True)
+            return
+        lim.session_profit_usd = max(0.0, float(v_prof))
 
         self.cfg["sizing"] = sz.to_dict()
         self.cfg["limits"] = lim.to_dict()
         save_config(self.cfg, self.config_path)
         self._set_notice("ok", "Đã lưu cấu hình khối lượng & quản trị rủi ro." if vi else "Position sizing & protection saved.")
-        self.paint_dashboard(probe_live=False, clear=True)
+        self.paint_dashboard(clear=True)
 
     def cmd_arm(self) -> None:
         vi = self.is_vi
-        ex = self.cfg.get("exchange") if isinstance(self.cfg.get("exchange"), dict) else {}
-        if not str(ex.get("api_key") or "").strip():
-            self._set_notice("err", "Hãy gắn khóa API bằng /api trước khi bật đặt lệnh." if vi else "Configure an API key with /api before arming.")
-            self.paint_dashboard(probe_live=False, clear=True)
+        if not self._any_slot_configured():
+            self._set_notice("err", "Hãy gắn ít nhất 1 khóa API bằng /api trước khi bật đặt lệnh." if vi else "Configure at least one API key with /api before arming.")
+            self.paint_dashboard(clear=True)
             return
-        st, detail = probe_exchange_api(self.cfg, timeout=5.0)
-        if st != "ok":
-            self._set_notice("err", f"{'Kiểm tra API sàn thất bại' if vi else 'Exchange API check failed'}: {detail}")
-            self.paint_dashboard(probe_live=False, clear=True)
+        snaps = probe_all_slots_parallel(self.cfg, data_dir=self.data_dir, timeout=5.0)
+        self._slot_snaps = snaps
+        ok_slots = [n for n, s in snaps.items() if s.get("state") == "ok"]
+        if not ok_slots:
+            first_err = next((s.get("detail") for s in snaps.values() if s.get("detail")), "Rejected")
+            self._set_notice("err", f"{'Kiểm tra API sàn thất bại' if vi else 'Exchange API check failed'}: {first_err}")
+            self.paint_dashboard(clear=True)
             return
         self.engine.arm()
-        self._set_notice("ok", "Đã BẬT chế độ tự động đặt lệnh lên sàn." if vi else "Order execution ARMED.")
-        self.paint_dashboard(probe_live=True, clear=True)
+        label = " + ".join(f"API {n}" for n in sorted(ok_slots))
+        self._set_notice("ok", f"{'Đã BẬT đặt lệnh tự động' if vi else 'Order execution ARMED'} ({label}).")
+        self.paint_dashboard(clear=True)
 
     def cmd_test(self, arg: str = "") -> None:
         sample = (
@@ -987,7 +1205,7 @@ class LuxBotApp:
             print(f"  {GREEN}✓ {msg}{RESET}")
             return True
         self._set_notice("ok" if ok else "err", msg)
-        self.paint_dashboard(probe_live=False, clear=True)
+        self.paint_dashboard(clear=True)
         return False
 
     def run_interactive(self) -> int:
@@ -997,7 +1215,7 @@ class LuxBotApp:
         with alt_screen():
             self.ensure_first_run_language()
             self.start_listeners()
-            self.paint_dashboard(probe_live=True, clear=True)
+            self.paint_dashboard(refresh_bg=True, clear=True)
             while True:
                 try:
                     self._in_prompt = True
@@ -1006,7 +1224,7 @@ class LuxBotApp:
                         slash_items=self._slash_items(),
                         render_box_fn=self._render_slash_palette,
                         on_palette_state=self._set_palette_state,
-                        on_hide_redraw=lambda: self.paint_dashboard(probe_live=False, clear=True),
+                        on_hide_redraw=lambda: self.paint_dashboard(refresh_bg=False, clear=True),
                     )
                 except (KeyboardInterrupt, EOFError):
                     print()
@@ -1015,7 +1233,7 @@ class LuxBotApp:
                     self._in_prompt = False
 
                 if not line:
-                    self.paint_dashboard(probe_live=False, clear=True)
+                    self.paint_dashboard(clear=True)
                     continue
                 parts = line.split(None, 1)
                 cmd = parts[0].lower()
@@ -1039,11 +1257,11 @@ class LuxBotApp:
                 elif cmd == "/disarm":
                     self.engine.disarm("user /disarm command")
                     self._set_notice("warn", "Đã tạm dừng đặt lệnh (vẫn giữ lắng nghe tín hiệu)." if self.is_vi else "Order execution DISARMED.")
-                    self.paint_dashboard(probe_live=False, clear=True)
+                    self.paint_dashboard(clear=True)
                 elif cmd == "/test":
                     self.cmd_test(rest)
                 elif cmd == "/status":
-                    self.paint_dashboard(probe_live=True, clear=True)
+                    self.paint_dashboard(refresh_bg=True, clear=True)
                 elif cmd == "/logs":
                     rows = [colorize_log_line(r) for r in self.engine.recent_logs(24)] or [
                         f"{DIM}{'Chưa có nhật ký hoạt động nào.' if self.is_vi else 'No activity logs yet.'}{RESET}"
@@ -1065,7 +1283,7 @@ class LuxBotApp:
                         else f"Unknown command `{cmd}`. Type `/` to view available commands."
                     )
                     self._set_notice("warn", msg)
-                    self.paint_dashboard(probe_live=False, clear=True)
+                    self.paint_dashboard(clear=True)
 
             self.stop_listeners()
 

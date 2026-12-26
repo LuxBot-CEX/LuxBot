@@ -393,10 +393,152 @@ def _paint_secret_line(prompt: str, length: int) -> None:
     sys.stdout.flush()
 
 
-def read_secret(prompt: str = "") -> str:
+def read_prompt(prompt: str = "", *, default: str = "") -> str | None:
+    """Read a single line with Ctrl+V paste and Esc-to-cancel (returns None on Esc)."""
+    suffix = f" [{default}]" if default != "" else ""
+    full_prompt = f"  {prompt}{suffix}: "
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        val = input(full_prompt).strip()
+        return val if val != "" else default
+
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            import ctypes
+            import ctypes.wintypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = ctypes.wintypes.HANDLE(kernel32.GetStdHandle(-11))
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+
+        sys.stdout.write(full_prompt)
+        sys.stdout.flush()
+        buf: list[str] = []
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                val = "".join(buf).strip()
+                return val if val != "" else default
+            if ch == "\x03":
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                raise KeyboardInterrupt
+            if ch == "\x1b":
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return None
+            if ch == "\x15":
+                buf.clear()
+                sys.stdout.write(f"\r\033[2K{full_prompt}")
+                sys.stdout.flush()
+                continue
+            if ch == "\x16":
+                pasted = _read_win32_clipboard().replace("\r", "").replace("\n", "")
+                if pasted:
+                    clean = [c for c in pasted if c.isprintable()]
+                    buf.extend(clean)
+                    sys.stdout.write("".join(clean))
+                    sys.stdout.flush()
+                continue
+            if ch == "\x08":
+                if buf:
+                    buf.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if ch.isprintable():
+                buf.append(ch)
+                chunk = [ch]
+                while msvcrt.kbhit():
+                    nxt = msvcrt.getwch()
+                    if nxt in ("\r", "\n"):
+                        sys.stdout.write("".join(chunk) + "\r\n")
+                        sys.stdout.flush()
+                        val = "".join(buf).strip()
+                        return val if val != "" else default
+                    if nxt in ("\x00", "\xe0"):
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                        continue
+                    if nxt.isprintable():
+                        buf.append(nxt)
+                        chunk.append(nxt)
+                sys.stdout.write("".join(chunk))
+                sys.stdout.flush()
+    else:
+        import select
+        import termios
+        import tty
+
+        sys.stdout.write(full_prompt)
+        sys.stdout.flush()
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        buf_b = bytearray()
+        try:
+            tty.setraw(fd)
+            while True:
+                r, _, _ = select.select([fd], [], [], None)
+                if not r:
+                    continue
+                ch_b = os.read(fd, 1)
+                if not ch_b:
+                    val = buf_b.decode("utf-8", errors="replace").strip()
+                    return val if val != "" else default
+                if ch_b in (b"\r", b"\n"):
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    val = buf_b.decode("utf-8", errors="replace").strip()
+                    return val if val != "" else default
+                if ch_b == b"\x03":
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    raise KeyboardInterrupt
+                if ch_b == b"\x1b":
+                    seq = b""
+                    while select.select([fd], [], [], 0.02)[0]:
+                        seq += os.read(fd, 1)
+                        if seq.endswith(b"~") or len(seq) >= 6:
+                            break
+                    if not seq:
+                        sys.stdout.write("\r\n")
+                        sys.stdout.flush()
+                        return None
+                    continue
+                if ch_b == b"\x15":
+                    buf_b.clear()
+                    sys.stdout.write(f"\r\033[2K{full_prompt}")
+                    sys.stdout.flush()
+                    continue
+                if ch_b in (b"\x7f", b"\x08"):
+                    if buf_b:
+                        txt = buf_b.decode("utf-8", errors="replace")[:-1]
+                        buf_b = bytearray(txt.encode("utf-8"))
+                        sys.stdout.write(f"\r\033[2K{full_prompt}{txt}")
+                        sys.stdout.flush()
+                    continue
+                if ch_b[0] >= 32:
+                    buf_b.extend(ch_b)
+                    sys.stdout.write(ch_b.decode("utf-8", errors="replace"))
+                    sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def read_secret(prompt: str = "") -> str | None:
     """Read a secret string interactively while displaying masked bullets + length.
 
-    Supports Ctrl+V / right-click paste, Backspace, Ctrl+U (clear line), and Esc (cancel).
+    Returns None when canceled via Esc; returns '' when Enter pressed on empty input.
     """
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         import getpass
@@ -439,7 +581,7 @@ def read_secret(prompt: str = "") -> str:
                 _paint_secret_line(prompt, 0)
                 sys.stdout.write("\r\n")
                 sys.stdout.flush()
-                return ""
+                return None
             if ch == "\x15":  # Ctrl+U -> clear input
                 buf.clear()
                 _paint_secret_line(prompt, 0)
@@ -519,7 +661,7 @@ def read_secret(prompt: str = "") -> str:
                         _paint_secret_line(prompt, 0)
                         sys.stdout.write("\r\n")
                         sys.stdout.flush()
-                        return ""
+                        return None
                     continue
                 if ch_b in (b"\x7f", b"\x08"):
                     if buf_u:
