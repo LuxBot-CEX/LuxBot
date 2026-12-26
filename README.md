@@ -65,14 +65,33 @@ Type `/` inside the terminal prompt to reveal the interactive command palette:
 | `/position` | Configure capital base, SL risk (`%` or `USDT`), leverage (`Max` or `Custom`), `LIMIT IOC` slippage `%`, max positions, and session stops |
 | `/arm` | Arm live/demo order execution |
 | `/disarm` | Pause order execution immediately while keeping signal listeners running |
+| `/bg` | Switch to **24/7 Background Daemon Mode** (safe to close terminal) & toggle OS login auto-start |
 | `/test` | Dry-run a JSON signal against current sizing and symbol filters without sending an order |
 | `/status` | Refresh exchange balances, open positions, and listener states |
 | `/logs` | View recent execution log lines |
 | `/lang` | Switch interface language (`English` / `Tiếng Việt`) |
 | `/update` | Update LuxBot in-place from GitHub (`luxbot --update`) |
-| `/quit` | Stop listeners and exit |
+| `/quit` | Exit dashboard (keeps background daemon running if active) |
 
-For headless VPS / `systemd` operation:
+### Background Daemon Mode (Windows, macOS & Linux)
+
+Run LuxBot invisibly in the background so you can close PowerShell / Terminal without interrupting execution:
+
+```bash
+# Start detached background daemon (or type /bg inside the interactive UI)
+luxbot --bg
+
+# Re-open live interactive control dashboard attached to the running daemon anytime
+luxbot
+
+# Check background daemon PID, uptime, balances & recent logs
+luxbot --status
+
+# Stop the background daemon cleanly
+luxbot --stop
+```
+
+For foreground headless VPS / `systemd` / Docker operation:
 
 ```bash
 luxbot --headless --config ~/.luxbot/config.json --arm
@@ -153,7 +172,7 @@ Cài xong chỉ cần gõ:
 luxbot
 ```
 
-*(Gõ `/lang` bên trong LuxBot để chuyển toàn bộ giao diện sang Tiếng Việt, hoặc gõ `/update` / `luxbot --update` khi cần cập nhật bản mới.)*
+*(Gõ `/lang` bên trong LuxBot để chuyển toàn bộ giao diện sang Tiếng Việt, gõ `/bg` hoặc `luxbot --bg` để bật **chạy ngầm nền 24/7** tắt cửa sổ PowerShell vẫn chạy, `luxbot --stop` để dừng chạy nền, hoặc gõ `/update` / `luxbot --update` khi cần cập nhật bản mới.)*
 
 ### Giới thiệu & Cơ chế an toàn
 

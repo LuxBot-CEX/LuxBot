@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from luxbot.daemon import append_persistent_log, read_persistent_logs
 from luxbot.exchange import (
     ExchangeAPI,
     OrderResult,
@@ -77,6 +78,8 @@ class ExecutionEngine:
         self._consec_entry_fails = 0
         self._balance_anchors: dict[int, dict[str, Any]] = {}
         self._logs: collections.deque[str] = collections.deque(maxlen=200)
+        for old_line in read_persistent_logs(self.data_dir, limit=80):
+            self._logs.append(old_line)
 
         self._stop_watchdog = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
@@ -98,11 +101,24 @@ class ExecutionEngine:
             items = list(self._logs)
         return items[-limit:]
 
+    def reload_logs_from_disk(self, limit: int = 80) -> bool:
+        """Sync recent logs from `luxbot.log` when attached to a running background daemon."""
+        disk_lines = read_persistent_logs(self.data_dir, limit=limit)
+        with self._lock:
+            cur = list(self._logs)[-limit:]
+            if disk_lines == cur:
+                return False
+            self._logs.clear()
+            for ln in disk_lines:
+                self._logs.append(ln)
+            return True
+
     def log(self, msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         line = f"[{stamp}] {msg}"
         with self._lock:
             self._logs.append(line)
+        append_persistent_log(self.data_dir, line)
         if self.on_log:
             self.on_log(line)
 

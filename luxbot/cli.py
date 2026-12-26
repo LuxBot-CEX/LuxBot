@@ -4,18 +4,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from luxbot import __version__
+from luxbot.daemon import (
+    clear_daemon_state,
+    format_uptime,
+    get_daemon_state,
+    is_autostart_enabled,
+    pop_daemon_command,
+    read_persistent_logs,
+    send_daemon_command,
+    set_autostart,
+    start_background_daemon,
+    stop_background_daemon,
+    write_daemon_state,
+)
 from luxbot.engine import ExecutionEngine
 from luxbot.exchange import (
     VENUE_DEMO,
@@ -79,12 +94,13 @@ SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("/position", "Configure capital, SL risk, leverage & slippage guard"),
     ("/arm", "Enable automatic order execution"),
     ("/disarm", "Pause order execution (keep listeners running)"),
+    ("/bg", "Run LuxBot in background (safe to close terminal) & autostart"),
     ("/test", "Dry-run a JSON signal without placing any order"),
     ("/status", "Refresh exchange wallet balances, positions & listeners"),
     ("/logs", "Show full recent execution activity logs"),
     ("/lang", "Switch interface language (English / Tiếng Việt)"),
     ("/update", "Update LuxBot to the latest release from GitHub"),
-    ("/quit", "Stop listeners and exit LuxBot"),
+    ("/quit", "Exit dashboard (keeps background daemon running if active)"),
 )
 
 SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
@@ -93,12 +109,13 @@ SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
     ("/position", "Cài đặt vốn, rủi ro chạm SL, đòn bẩy & giới hạn trượt giá"),
     ("/arm", "Bật chế độ tự động đặt lệnh lên sàn"),
     ("/disarm", "Tạm dừng đặt lệnh (vẫn giữ kết nối lắng nghe tín hiệu)"),
+    ("/bg", "Chế độ chạy nền (tắt cửa sổ vẫn chạy 24/7) & tự mở cùng máy"),
     ("/test", "Chạy thử gói JSON để kiểm tra khối lượng (không gửi lệnh)"),
     ("/status", "Làm mới số dư ví, vị thế đang mở và trạng thái kết nối"),
     ("/logs", "Xem toàn bộ nhật ký hoạt động chi tiết"),
     ("/lang", "Đổi ngôn ngữ hiển thị (Tiếng Việt / English)"),
     ("/update", "Cập nhật LuxBot bản mới nhất từ GitHub"),
-    ("/quit", "Ngắt kết nối và thoát LuxBot"),
+    ("/quit", "Thoát bảng điều khiển (nếu đang chạy nền thì vẫn chạy tiếp)"),
 )
 
 
@@ -255,6 +272,11 @@ class LuxBotApp:
         self._slot_snaps: dict[int, dict[str, Any]] = {}
         self._syncing_slots = False
         self._notice: tuple[str, str] | None = None
+        self._is_daemon_worker = False
+        self._bg_cache: dict[str, Any] | None = None
+        self._exit_banner: list[str] = []
+        self._stop_follower = threading.Event()
+        self._follower_thread: threading.Thread | None = None
         self.engine = ExecutionEngine(
             self.cfg,
             data_dir=self.data_dir,
@@ -356,13 +378,20 @@ class LuxBotApp:
             f"{DIM}{'Chưa có hoạt động nào. Gõ /test để chạy thử gói JSON mẫu.' if vi else 'No activity yet. Type /test to dry-run a sample JSON signal.'}{RESET}"
         ]
 
-    def _on_engine_log(self, line: str) -> None:
-        if not self._interactive:
-            with self._print_lock:
-                sys.stdout.write(f"  {colorize_log_line(line)}\n")
-                sys.stdout.flush()
-            return
-        if not self._in_prompt or self._palette_open or not self._activity_geo:
+    def _bg_state(self, *, refresh: bool = False) -> dict[str, Any] | None:
+        if self._is_daemon_worker:
+            return None
+        if refresh or self._bg_cache is None:
+            self._bg_cache = get_daemon_state(self.data_dir)
+        return self._bg_cache
+
+    def _notify_daemon_reload(self) -> None:
+        if not self._is_daemon_worker and get_daemon_state(self.data_dir) is not None:
+            send_daemon_command(self.data_dir, "reload")
+            self._bg_cache = get_daemon_state(self.data_dir)
+
+    def _repaint_activity_in_place(self) -> None:
+        if not self._interactive or not self._in_prompt or self._palette_open or not self._activity_geo:
             return
         start_row, vis_rows, inner_w = self._activity_geo
         rows = self._build_activity_rows(vis_rows)
@@ -378,6 +407,14 @@ class LuxBotApp:
         with self._print_lock:
             sys.stdout.write("".join(buf))
             sys.stdout.flush()
+
+    def _on_engine_log(self, line: str) -> None:
+        if not self._interactive:
+            with self._print_lock:
+                sys.stdout.write(f"  {colorize_log_line(line)}\n")
+                sys.stdout.flush()
+            return
+        self._repaint_activity_in_place()
 
     def _repaint_overview_in_place(self) -> None:
         """Update Right Overview card in-place without clearing screen or interrupting prompt input."""
@@ -436,6 +473,12 @@ class LuxBotApp:
 
     def start_listeners(self) -> None:
         self.stop_listeners()
+        if not self._is_daemon_worker:
+            bg = get_daemon_state(self.data_dir)
+            self._bg_cache = bg
+            if bg is not None:
+                send_daemon_command(self.data_dir, "reload")
+                return
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
         if bool(src.get("webhook_enabled", False)):
             self.webhook = LocalWebhookServer(
@@ -481,6 +524,19 @@ class LuxBotApp:
         url = str(src.get("stream_url") or "").strip()
         if not (src.get("stream_enabled") and url):
             return "Chưa cài" if vi else "Not configured"
+        bg = self._bg_state()
+        if bg is not None:
+            proto = str(bg.get("stream_transport") or ("WS" if url.lower().startswith(("ws://", "wss://")) else "SSE"))
+            sk = str(bg.get("stream_status_kind") or "")
+            err = str(bg.get("stream_last_error") or "")
+            if bg.get("stream_connected"):
+                return f"{'Đã kết nối' if vi else 'Connected'} ({proto})"
+            if sk == "auth_error":
+                return f"{'Sai khóa' if vi else 'Auth error'} ({err or '401'})"
+            if sk == "error":
+                base = "Mất kết nối" if vi else "Disconnected"
+                return f"{base} ({err})" if err else base
+            return "Đang kết nối…" if vi else "Connecting…"
         st = self.stream
         if st and st.connected:
             proto = st.transport or ("WS" if url.lower().startswith(("ws://", "wss://")) else "SSE")
@@ -499,6 +555,19 @@ class LuxBotApp:
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
         if not src.get("webhook_enabled"):
             return "Chưa cài" if vi else "Not configured"
+        bg = self._bg_state()
+        if bg is not None:
+            port_bg = int(bg.get("webhook_port") or src.get("webhook_port") or 8788)
+            if not bg.get("webhook_running"):
+                return f"{'Lỗi mở cổng' if vi else 'Bind error'} :{port_bg}"
+            rc_bg = int(bg.get("webhook_received_count") or 0)
+            if rc_bg > 0:
+                at_bg = f" ({bg.get('webhook_last_received_at')})" if bg.get("webhook_last_received_at") else ""
+                unit = "gói" if vi else "pkt"
+                return f":{port_bg} · {rc_bg} {unit}{at_bg}"
+            if bg.get("webhook_last_auth_error"):
+                return f"{'Sai Secret' if vi else 'Bad secret'} (:{port_bg})"
+            return f"Chờ POST :{port_bg} (0 gói)" if vi else f"Waiting :{port_bg} (0 pkt)"
         wh = self.webhook
         port = wh.port if wh else int(src.get("webhook_port") or 8788)
         if not wh or not wh.running:
@@ -576,18 +645,25 @@ class LuxBotApp:
 
         # ── 2. Signal Sources (4 clear states: Off / Waiting / Connected / Error) ──
         src_rows: list[str] = []
+        bg = self._bg_state()
         stream_url_s = str(src.get("stream_url") or "").strip()
         if has_stream:
             st = self.stream
-            if st and st.connected:
-                proto = st.transport or ("WS" if stream_url_s.lower().startswith(("ws://", "wss://")) else "SSE")
-                line = f"{GREEN}●{RESET}  Signal API: {GREEN}{'Đã kết nối' if vi else 'Connected'} ({proto}){RESET}"
-            elif st and st.status_kind == "auth_error":
-                err = st.last_error or "401"
+            s_conn = bool(bg.get("stream_connected")) if bg is not None else bool(st and st.connected)
+            s_kind = str(bg.get("stream_status_kind") or "") if bg is not None else str(st.status_kind if st else "")
+            s_err = str(bg.get("stream_last_error") or "") if bg is not None else str(st.last_error if st else "")
+            s_tr = (
+                str(bg.get("stream_transport") or "")
+                if bg is not None
+                else str(st.transport if st else "")
+            ) or ("WS" if stream_url_s.lower().startswith(("ws://", "wss://")) else "SSE")
+            if s_conn:
+                line = f"{GREEN}●{RESET}  Signal API: {GREEN}{'Đã kết nối' if vi else 'Connected'} ({s_tr}){RESET}"
+            elif s_kind == "auth_error":
+                err = s_err or "401"
                 line = f"{RED}×{RESET}  Signal API: {RED}{'Sai khóa' if vi else 'Auth error'} ({err}){RESET}"
-            elif st and st.status_kind == "error":
-                err = st.last_error
-                err_tail = f" {DIM}({err}){RESET}" if err else ""
+            elif s_kind == "error":
+                err_tail = f" {DIM}({s_err}){RESET}" if s_err else ""
                 line = f"{RED}×{RESET}  Signal API: {RED}{'Mất kết nối' if vi else 'Disconnected'}{RESET}{err_tail}"
             else:
                 line = f"{YELLOW}…{RESET}  Signal API: {YELLOW}{'Đang kết nối…' if vi else 'Connecting…'}{RESET}"
@@ -599,20 +675,29 @@ class LuxBotApp:
 
         if has_webhook:
             wh = self.webhook
-            port = wh.port if wh else int(src.get("webhook_port") or 8788)
+            port = (
+                int(bg.get("webhook_port") or src.get("webhook_port") or 8788)
+                if bg is not None
+                else (wh.port if wh else int(src.get("webhook_port") or 8788))
+            )
             host = wh.host if wh else str(src.get("webhook_host") or "127.0.0.1")
-            if not wh or not wh.running:
+            wh_running = bool(bg.get("webhook_running")) if bg is not None else bool(wh and wh.running)
+            wh_rc = int(bg.get("webhook_received_count") or 0) if bg is not None else int(wh.received_count if wh else 0)
+            wh_at = str(bg.get("webhook_last_received_at") or "") if bg is not None else str(wh.last_received_at if wh else "")
+            wh_bad = bool(bg.get("webhook_last_auth_error")) if bg is not None else bool(wh and wh.last_auth_error)
+            wh_has_sec = bool(str(src.get("webhook_secret") or "").strip())
+            if not wh_running:
                 err_lbl = f"{'Lỗi mở cổng' if vi else 'Bind error'} :{port}"
                 src_rows.append(f"{RED}×{RESET}  Webhook   : {RED}{err_lbl}{RESET}")
-            elif wh.received_count > 0:
-                at_s = f" ({wh.last_received_at})" if wh.last_received_at else ""
+            elif wh_rc > 0:
+                at_s = f" ({wh_at})" if wh_at else ""
                 unit = "gói" if vi else "pkt"
-                line = f"{GREEN}●{RESET}  Webhook   : {GREEN}:{port} · {wh.received_count} {unit}{at_s}{RESET}"
+                line = f"{GREEN}●{RESET}  Webhook   : {GREEN}:{port} · {wh_rc} {unit}{at_s}{RESET}"
                 if not compact_sidebar:
-                    sec_s = "HMAC" if wh.secret else ("nội bộ" if vi else "local")
+                    sec_s = "HMAC" if wh_has_sec else ("nội bộ" if vi else "local")
                     line += f" {DIM}({host} · {sec_s}){RESET}"
                 src_rows.append(line)
-            elif wh.last_auth_error:
+            elif wh_bad:
                 src_rows.append(
                     f"{RED}×{RESET}  Webhook   : {RED}{'Sai Secret' if vi else 'Bad secret'} (:{port}){RESET}"
                 )
@@ -620,8 +705,8 @@ class LuxBotApp:
                 wait_lbl = f"Chờ POST :{port} (0 gói)" if vi else f"Waiting :{port} (0 pkt)"
                 line = f"{YELLOW}◐{RESET}  Webhook   : {YELLOW}{wait_lbl}{RESET}"
                 if not compact_sidebar:
-                    sec_s = "có HMAC · chờ tín hiệu" if (vi and wh.secret) else (
-                        "HMAC on · awaiting POST" if wh.secret else (
+                    sec_s = "có HMAC · chờ tín hiệu" if (vi and wh_has_sec) else (
+                        "HMAC on · awaiting POST" if wh_has_sec else (
                             "cổng cục bộ · chưa gắn nguồn" if vi else "local port · no source yet"
                         )
                     )
@@ -629,7 +714,7 @@ class LuxBotApp:
                     src_rows.append(line)
                 else:
                     src_rows.append(line)
-                    if wh.secret:
+                    if wh_has_sec:
                         sub = f"{host} · có HMAC · chờ tín hiệu" if vi else f"{host} · HMAC on · awaiting POST"
                     else:
                         sub = "Cổng cục bộ · chưa gắn nguồn" if vi else "Local port · no source yet"
@@ -715,16 +800,21 @@ class LuxBotApp:
         w = width if width is not None else term_width()
         h = height if height is not None else rows
 
+        bg = self._bg_state(refresh=True)
+        bg_pid = int(bg.get("pid") or 0) if bg is not None else 0
+        is_armed = bool(bg.get("armed")) if bg is not None else self.engine.armed
+
         subtitle = "Trình thực thi Futures cục bộ" if vi else "Local CEX Futures Execution Client"
         head_left = f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}v{__version__}{RESET}  {DIM}·  {subtitle}{RESET}"
-        if self.engine.armed:
-            arm_badge = f"{GREEN}{BOLD}[ ● {'Đang bật đặt lệnh' if vi else 'ARMED'} ]{RESET}"
+        bg_tag = (f"{BRIGHT_CYAN}{'Chạy nền' if vi else 'BG'} #{bg_pid}{RESET} · " if bg_pid > 0 else "")
+        if is_armed:
+            arm_badge = f"{BOLD}[ {bg_tag}{GREEN}● {'Đang bật đặt lệnh' if vi else 'ARMED'}{RESET}{BOLD} ]{RESET}"
         else:
-            arm_badge = f"{YELLOW}{BOLD}[ ○ {'Đang tắt đặt lệnh' if vi else 'DISARMED'} ]{RESET}"
+            arm_badge = f"{BOLD}[ {bg_tag}{YELLOW}○ {'Đang tắt đặt lệnh' if vi else 'DISARMED'}{RESET}{BOLD} ]{RESET}"
         head_lines = render_box_lines(
             [split_left_right(head_left, arm_badge, w - 4)],
             width=w,
-            border_color=CYAN if self.engine.armed else GRAY,
+            border_color=CYAN if (is_armed or bg_pid > 0) else GRAY,
         )
 
         footer_rows: list[str] = []
@@ -733,10 +823,12 @@ class LuxBotApp:
             nc = GREEN if nk == "ok" else (RED if nk == "err" else YELLOW)
             mark = "✓" if nk == "ok" else ("×" if nk == "err" else "!")
             footer_rows.append(f"  {nc}{mark} {nt}{RESET}")
+        quit_lbl_vi = "đóng bảng (vẫn chạy nền)" if bg_pid > 0 else "thoát"
+        quit_lbl_en = "detach (keep BG)" if bg_pid > 0 else "exit"
         hint_line = (
-            f"  {DIM}Gõ {RESET}{BRIGHT_CYAN}/{RESET}{DIM} mở bảng lệnh · {RESET}{CYAN}/status{RESET}{DIM} làm mới · {RESET}{CYAN}/logs{RESET}{DIM} nhật ký · {RESET}{CYAN}/lang{RESET}{DIM} ngôn ngữ · {RESET}{CYAN}/quit{RESET}{DIM} thoát{RESET}"
+            f"  {DIM}Gõ {RESET}{BRIGHT_CYAN}/{RESET}{DIM} bảng lệnh · {RESET}{CYAN}/bg{RESET}{DIM} chạy nền · {RESET}{CYAN}/status{RESET}{DIM} làm mới · {RESET}{CYAN}/logs{RESET}{DIM} nhật ký · {RESET}{CYAN}/quit{RESET}{DIM} {quit_lbl_vi}{RESET}"
             if vi
-            else f"  {DIM}Type {RESET}{BRIGHT_CYAN}/{RESET}{DIM} for menu · {RESET}{CYAN}/status{RESET}{DIM} refresh · {RESET}{CYAN}/logs{RESET}{DIM} full logs · {RESET}{CYAN}/lang{RESET}{DIM} lang · {RESET}{CYAN}/quit{RESET}{DIM} exit{RESET}"
+            else f"  {DIM}Type {RESET}{BRIGHT_CYAN}/{RESET}{DIM} menu · {RESET}{CYAN}/bg{RESET}{DIM} background · {RESET}{CYAN}/status{RESET}{DIM} refresh · {RESET}{CYAN}/logs{RESET}{DIM} logs · {RESET}{CYAN}/quit{RESET}{DIM} {quit_lbl_en}{RESET}"
         )
         footer_rows.append(hint_line)
         reserved_bottom = len(footer_rows) + 2
@@ -888,6 +980,7 @@ class LuxBotApp:
                 save_config(self.cfg, self.config_path)
                 self._slot_snaps.pop(sn, None)
                 self.engine.reload_exchange()
+                self._notify_daemon_reload()
                 self._set_notice("ok", f"{'Đã xóa khóa' if vi else 'Cleared'} API {sn}.")
             self.paint_dashboard(clear=True)
             return
@@ -985,6 +1078,7 @@ class LuxBotApp:
         if snap is not None:
             self._slot_snaps[slot_num] = snap
         self.engine.reload_exchange()
+        self._notify_daemon_reload()
         self._set_notice("ok", f"API {slot_num} · {'Đã lưu & kết nối thành công' if vi else 'Saved & verified'} ({detail}).")
         # Instant zero-blank-screen transition using the snapshot just returned by verify_key_against_venues!
         self.paint_dashboard(refresh_bg=False, clear=True)
@@ -1046,6 +1140,7 @@ class LuxBotApp:
             src["close_on_exit_signal"] = not exit_on
             self.cfg["source"] = src
             save_config(self.cfg, self.config_path)
+            self._notify_daemon_reload()
             state_txt = (
                 ("Đã BẬT tự đóng theo tín hiệu thoát." if not exit_on else "Đã TẮT tự đóng theo tín hiệu thoát.")
                 if vi
@@ -1316,6 +1411,7 @@ class LuxBotApp:
         self.cfg["sizing"] = sz.to_dict()
         self.cfg["limits"] = lim.to_dict()
         save_config(self.cfg, self.config_path)
+        self._notify_daemon_reload()
         self._set_notice("ok", "Đã lưu cấu hình khối lượng & quản trị rủi ro." if vi else "Position sizing & protection saved.")
         self.paint_dashboard(clear=True)
 
@@ -1334,9 +1430,224 @@ class LuxBotApp:
             self.paint_dashboard(clear=True)
             return
         self.engine.arm()
+        self._notify_daemon_reload()
         label = " + ".join(f"API {n}" for n in sorted(ok_slots))
         self._set_notice("ok", f"{'Đã BẬT đặt lệnh tự động' if vi else 'Order execution ARMED'} ({label}).")
         self.paint_dashboard(clear=True)
+
+    def cmd_bg(self, arg: str = "") -> str:
+        """Manage background daemon mode & OS autostart. Returns 'exit' when detaching terminal."""
+        vi = self.is_vi
+        sub = arg.strip().lower()
+        bg = get_daemon_state(self.data_dir)
+        self._bg_cache = bg
+
+        if sub in ("on", "start"):
+            self.stop_listeners()
+            ok, pid, _tag = start_background_daemon(self.config_path)
+            if ok:
+                self._exit_banner = self._format_bg_detach_banner(pid)
+                return "exit"
+            self.start_listeners()
+            self._set_notice("err", "Không mở được tiến trình chạy nền." if vi else "Failed to launch background daemon.")
+            self.paint_dashboard(clear=True)
+            return ""
+
+        if sub in ("off", "stop"):
+            was, pid = stop_background_daemon(self.data_dir)
+            self._bg_cache = None
+            if was:
+                self.start_listeners()
+                self._set_notice("ok", f"{'Đã tắt chạy nền' if vi else 'Stopped background daemon'} (#{pid}) — {'chuyển về cửa sổ này.' if vi else 'running in this window.'}")
+            else:
+                self._set_notice("warn", "LuxBot hiện không chạy nền." if vi else "Background daemon is not running.")
+            self.paint_dashboard(clear=True)
+            return ""
+
+        auto_on = is_autostart_enabled()
+        auto_desc = (
+            ("Đang BẬT — bấm để tắt" if auto_on else "Đang TẮT — bấm để tự chạy nền khi mở máy")
+            if vi
+            else ("Currently ON — click to disable" if auto_on else "Currently OFF — click to auto-start on login")
+        )
+
+        if bg is None:
+            opts = [
+                (
+                    "Bật chạy nền & đóng cửa sổ này" if vi else "Start background mode & close this window",
+                    "Tắt PowerShell / Terminal thì LuxBot vẫn chạy ngầm 24/7" if vi else "Safe to close terminal; LuxBot continues running 24/7",
+                ),
+                (
+                    "Bật chạy nền (vẫn giữ bảng theo dõi này mở)" if vi else "Start background mode (keep dashboard open)",
+                    "Chuyển sang tiến trình ngầm và xem trực tiếp nhật ký tại đây" if vi else "Spawn daemon and monitor live activity here",
+                ),
+                (
+                    "Tự khởi động chạy nền khi mở máy" if vi else "Auto-start in background on OS login",
+                    auto_desc,
+                ),
+                ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
+            ]
+            idx = pick_option(
+                header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /bg{RESET}",
+                header_right=f"{YELLOW}{'Chưa bật chạy nền' if vi else 'Foreground Mode'}{RESET}",
+                prompt_title="Chế độ chạy ngầm nền (Background Daemon)" if vi else "Background Daemon Mode",
+                options=opts,
+                hint="↑ / ↓ hoặc 1–4 + Enter · Esc quay lại" if vi else "Arrows or 1–4 + Enter · Esc back",
+                default_index=0,
+                allow_escape=True,
+            )
+            if idx < 0 or idx == 3:
+                self.paint_dashboard(clear=True)
+                return ""
+            if idx in (0, 1):
+                self.stop_listeners()
+                ok, pid, err_tag = start_background_daemon(self.config_path)
+                if not ok:
+                    self.start_listeners()
+                    self._set_notice("err", f"{'Không khởi động được chạy nền' if vi else 'Background launch failed'} ({err_tag}).")
+                    self.paint_dashboard(clear=True)
+                    return ""
+                self._bg_cache = get_daemon_state(self.data_dir)
+                if idx == 0:
+                    self._exit_banner = self._format_bg_detach_banner(pid)
+                    return "exit"
+                self._set_notice(
+                    "ok",
+                    f"{'Đã chuyển sang chạy nền' if vi else 'Switched to background mode'} (PID #{pid}). {'Tắt cửa sổ bất kỳ lúc nào LuxBot vẫn chạy!' if vi else 'Safe to close window anytime!'}",
+                )
+                self.paint_dashboard(clear=True)
+                return ""
+            if idx == 2:
+                ok_a, info_a = set_autostart(not auto_on, self.config_path)
+                if ok_a:
+                    msg_a = (
+                        ("Đã BẬT tự chạy nền khi đăng nhập máy." if not auto_on else "Đã TẮT tự chạy nền khi mở máy.")
+                        if vi
+                        else ("Enabled background auto-start on login." if not auto_on else "Disabled background auto-start on login.")
+                    )
+                    self._set_notice("ok", msg_a)
+                else:
+                    self._set_notice("err", f"Autostart error: {info_a}")
+                self.paint_dashboard(clear=True)
+                return ""
+
+        # Background daemon IS currently running
+        pid_bg = int(bg.get("pid") or 0)
+        up_bg = format_uptime(bg.get("started_at"), vi=vi)
+        opts_on = [
+            (
+                "Đóng bảng điều khiển (giữ LuxBot chạy nền)" if vi else "Close dashboard (keep LuxBot running in background)",
+                f"PID #{pid_bg} · {'đã chạy' if vi else 'uptime'} {up_bg}",
+            ),
+            (
+                "Dừng hẳn LuxBot chạy nền & thoát" if vi else "Stop background LuxBot completely & exit",
+                "Ngắt toàn bộ kết nối nhận tín hiệu và tắt tiến trình ngầm" if vi else "Disconnect all listeners and terminate daemon",
+            ),
+            (
+                "Tắt chạy nền, chuyển về chạy trên cửa sổ này" if vi else "Switch back to foreground mode in this window",
+                "Dừng tiến trình ngầm và gắn trực tiếp vào cửa sổ hiện tại" if vi else "Stop daemon and run listeners inside this terminal",
+            ),
+            (
+                "Tự khởi động chạy nền khi mở máy" if vi else "Auto-start in background on OS login",
+                auto_desc,
+            ),
+            ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
+        ]
+        idx_on = pick_option(
+            header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /bg{RESET}",
+            header_right=f"{GREEN}● {'Đang chạy nền' if vi else 'Background Active'} #{pid_bg} ({up_bg}){RESET}",
+            prompt_title="Quản lý LuxBot đang chạy nền" if vi else "Manage Active Background Daemon",
+            options=opts_on,
+            hint="↑ / ↓ hoặc 1–5 + Enter · Esc quay lại" if vi else "Arrows or 1–5 + Enter · Esc back",
+            default_index=0,
+            allow_escape=True,
+        )
+        if idx_on < 0 or idx_on == 4:
+            self.paint_dashboard(clear=True)
+            return ""
+        if idx_on == 0:
+            self._exit_banner = self._format_bg_detach_banner(pid_bg)
+            return "exit"
+        if idx_on == 1:
+            stop_background_daemon(self.data_dir)
+            self._bg_cache = None
+            self._exit_banner = [
+                f"  {YELLOW}● {'Đã dừng hoàn toàn tiến trình LuxBot chạy nền' if vi else 'Stopped LuxBot background daemon'} (PID #{pid_bg}).{RESET}"
+            ]
+            return "exit"
+        if idx_on == 2:
+            stop_background_daemon(self.data_dir)
+            self._bg_cache = None
+            self.start_listeners()
+            self._set_notice("ok", "Đã tắt chạy nền và chuyển về chạy tại cửa sổ này." if vi else "Switched back to foreground mode.")
+            self.paint_dashboard(clear=True)
+            return ""
+        if idx_on == 3:
+            ok_a, info_a = set_autostart(not auto_on, self.config_path)
+            if ok_a:
+                msg_a = (
+                    ("Đã BẬT tự chạy nền khi đăng nhập máy." if not auto_on else "Đã TẮT tự chạy nền khi mở máy.")
+                    if vi
+                    else ("Enabled background auto-start on login." if not auto_on else "Disabled background auto-start on login.")
+                )
+                self._set_notice("ok", msg_a)
+            else:
+                self._set_notice("err", f"Autostart error: {info_a}")
+            self.paint_dashboard(clear=True)
+        return ""
+
+    def _format_bg_detach_banner(self, pid: int) -> list[str]:
+        vi = self.is_vi
+        arm_on = bool(self.cfg.get("armed"))
+        if vi:
+            st_txt = f"{GREEN}● Đang bật đặt lệnh{RESET}" if arm_on else f"{YELLOW}○ Đang tắt đặt lệnh{RESET}"
+            return [
+                f"  {GREEN}✓ LuxBot đang chạy ngầm nền (PID #{pid}) · {st_txt}",
+                f"  {DIM}• Bạn có thể đóng hẳn cửa sổ PowerShell / Terminal này.{RESET}",
+                f"  {DIM}• Gõ {RESET}{CYAN}luxbot{RESET}{DIM} bất kỳ lúc nào để mở lại bảng theo dõi, {RESET}{CYAN}luxbot --status{RESET}{DIM} xem nhanh, hoặc {RESET}{CYAN}luxbot --stop{RESET}{DIM} để dừng hẳn.{RESET}",
+            ]
+        st_txt = f"{GREEN}● ARMED{RESET}" if arm_on else f"{YELLOW}○ DISARMED{RESET}"
+        return [
+            f"  {GREEN}✓ LuxBot is running in the background (PID #{pid}) · {st_txt}",
+            f"  {DIM}• You may safely close this terminal window.{RESET}",
+            f"  {DIM}• Run {RESET}{CYAN}luxbot{RESET}{DIM} anytime to re-open dashboard, {RESET}{CYAN}luxbot --status{RESET}{DIM} to inspect, or {RESET}{CYAN}luxbot --stop{RESET}{DIM} to stop.{RESET}",
+        ]
+
+    def _start_bg_follower(self) -> None:
+        self._stop_follower.clear()
+
+        def _loop() -> None:
+            last_snap_key: tuple[Any, ...] | None = None
+            while not self._stop_follower.wait(1.0):
+                st = get_daemon_state(self.data_dir)
+                self._bg_cache = st
+                if st is None:
+                    if last_snap_key is not None:
+                        last_snap_key = None
+                        self._repaint_overview_in_place()
+                    continue
+                if self.engine.reload_logs_from_disk(limit=80):
+                    self._repaint_activity_in_place()
+                snap_key = (
+                    st.get("pid"),
+                    st.get("armed"),
+                    st.get("stream_connected"),
+                    st.get("stream_status_kind"),
+                    st.get("stream_last_error"),
+                    st.get("webhook_running"),
+                    st.get("webhook_received_count"),
+                    st.get("webhook_last_auth_error"),
+                )
+                if snap_key != last_snap_key:
+                    last_snap_key = snap_key
+                    self.cfg["armed"] = bool(st.get("armed"))
+                    self._repaint_overview_in_place()
+
+        self._follower_thread = threading.Thread(target=_loop, name="luxbot-bg-follower", daemon=True)
+        self._follower_thread.start()
+
+    def _stop_bg_follower(self) -> None:
+        self._stop_follower.set()
 
     def cmd_test(self, arg: str = "") -> None:
         sample = (
@@ -1353,8 +1664,15 @@ class LuxBotApp:
 
     def cmd_update(self) -> bool:
         vi = self.is_vi
+        was_bg = get_daemon_state(self.data_dir) is not None
+        if was_bg:
+            stop_background_daemon(self.data_dir)
+            self._bg_cache = None
         print(f"  {DIM}{'Đang kiểm tra bản mới nhất trên GitHub…' if vi else 'Checking latest release on GitHub…'}{RESET}")
         ok, changed, msg = self_update(vi=vi)
+        if was_bg:
+            start_background_daemon(self.config_path)
+            self._bg_cache = get_daemon_state(self.data_dir)
         if ok and changed:
             print(f"  {GREEN}✓ {msg}{RESET}")
             return True
@@ -1369,6 +1687,13 @@ class LuxBotApp:
         with alt_screen():
             self.ensure_first_run_language()
             self.start_listeners()
+            self._start_bg_follower()
+            if self._bg_state() is not None:
+                pid_init = int(self._bg_state()["pid"])  # type: ignore[index]
+                self._set_notice(
+                    "ok",
+                    f"{'Đang kết nối tới LuxBot chạy nền' if self.is_vi else 'Attached to background LuxBot'} (PID #{pid_init}). {'Gõ /bg để quản lý chạy nền.' if self.is_vi else 'Type /bg to manage.'}",
+                )
             self.paint_dashboard(refresh_bg=True, clear=True)
             while True:
                 try:
@@ -1394,6 +1719,9 @@ class LuxBotApp:
                 rest = parts[1] if len(parts) > 1 else ""
 
                 if cmd in ("/quit", "/exit", "quit", "exit"):
+                    cur_bg = get_daemon_state(self.data_dir)
+                    if cur_bg is not None:
+                        self._exit_banner = self._format_bg_detach_banner(int(cur_bg.get("pid") or 0))
                     break
                 elif cmd in ("/help", "help", "/"):
                     clear_screen()
@@ -1410,13 +1738,19 @@ class LuxBotApp:
                     self.cmd_arm()
                 elif cmd == "/disarm":
                     self.engine.disarm("user /disarm command")
+                    self._notify_daemon_reload()
                     self._set_notice("warn", "Đã tạm dừng đặt lệnh (vẫn giữ lắng nghe tín hiệu)." if self.is_vi else "Order execution DISARMED.")
                     self.paint_dashboard(clear=True)
+                elif cmd in ("/bg", "/background", "/daemon"):
+                    if self.cmd_bg(rest) == "exit":
+                        break
                 elif cmd == "/test":
                     self.cmd_test(rest)
                 elif cmd == "/status":
+                    self.engine.reload_logs_from_disk(limit=80)
                     self.paint_dashboard(refresh_bg=True, clear=True)
                 elif cmd == "/logs":
+                    self.engine.reload_logs_from_disk(limit=80)
                     rows = [colorize_log_line(r) for r in self.engine.recent_logs(24)] or [
                         f"{DIM}{'Chưa có nhật ký hoạt động nào.' if self.is_vi else 'No activity logs yet.'}{RESET}"
                     ]
@@ -1439,12 +1773,111 @@ class LuxBotApp:
                     self._set_notice("warn", msg)
                     self.paint_dashboard(clear=True)
 
+            self._stop_bg_follower()
             self.stop_listeners()
 
+        if self._exit_banner:
+            print()
+            for ln in self._exit_banner:
+                print(ln)
+            print()
         if respawn:
             return subprocess.call(
                 [sys.executable, "-m", "luxbot", "--config", str(self.config_path)]
             )
+        return 0
+
+    def _collect_daemon_snapshot(self, started_at: float) -> dict[str, Any]:
+        st = self.stream
+        wh = self.webhook
+        src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
+        return {
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "heartbeat_at": time.time(),
+            "version": __version__,
+            "armed": self.engine.armed,
+            "stream_connected": bool(st and st.connected),
+            "stream_status_kind": str(st.status_kind if st else ""),
+            "stream_transport": str(st.transport if st else ""),
+            "stream_last_error": str(st.last_error if st else ""),
+            "webhook_running": bool(wh and wh.running),
+            "webhook_port": int(wh.port if wh else (src.get("webhook_port") or 8788)),
+            "webhook_received_count": int(wh.received_count if wh else 0),
+            "webhook_last_received_at": str(wh.last_received_at if wh else ""),
+            "webhook_last_auth_error": bool(wh and wh.last_auth_error),
+        }
+
+    def _reload_daemon_config(self) -> None:
+        new_cfg = load_config(self.config_path)
+        old_src = json.dumps(self.cfg.get("source") or {}, sort_keys=True)
+        new_src = json.dumps(new_cfg.get("source") or {}, sort_keys=True)
+        old_ex = json.dumps(self.cfg.get("exchange") or {}, sort_keys=True)
+        new_ex = json.dumps(new_cfg.get("exchange") or {}, sort_keys=True)
+        was_armed = bool(self.cfg.get("armed"))
+        now_armed = bool(new_cfg.get("armed"))
+
+        self.cfg.clear()
+        self.cfg.update(new_cfg)
+        if old_ex != new_ex:
+            self.engine.reload_exchange()
+        if old_src != new_src:
+            self.start_listeners()
+        if now_armed and not was_armed:
+            self.engine._capture_balance_anchors()
+            slots_str = "+".join(f"API {n}" for n in sorted(self.engine.slot_exchanges))
+            self.engine.log(f"[ARMED] Order execution ENABLED ({slots_str}).")
+        elif was_armed and not now_armed:
+            self.engine.log("[DISARMED] Order execution PAUSED (remote config sync).")
+
+    def run_daemon_worker(self, *, force_arm: bool = False) -> int:
+        """Detached background worker loop (`--daemon-worker`)."""
+        self._is_daemon_worker = True
+        self._interactive = False
+        if not str(self.cfg.get("lang") or "").strip():
+            self.cfg["lang"] = "en"
+        stop_event = threading.Event()
+        started_at = time.time()
+
+        def _on_sig(signum: int, frame: Any) -> None:
+            del signum, frame
+            stop_event.set()
+
+        try:
+            signal.signal(signal.SIGINT, _on_sig)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _on_sig)
+        except Exception:
+            pass
+
+        if force_arm and self._any_slot_configured():
+            self.engine.arm()
+        self.start_listeners()
+        last_mtime = self.config_path.stat().st_mtime_ns if self.config_path.is_file() else 0
+        last_hb = 0.0
+        write_daemon_state(self.data_dir, self._collect_daemon_snapshot(started_at))
+        self.engine.log(f"[DAEMON] Background daemon active (PID #{os.getpid()}).")
+        try:
+            while not stop_event.wait(0.4):
+                cmd_act = pop_daemon_command(self.data_dir)
+                if cmd_act == "stop":
+                    break
+                cur_mtime = self.config_path.stat().st_mtime_ns if self.config_path.is_file() else 0
+                if cmd_act in ("reload", "arm") or cur_mtime != last_mtime:
+                    last_mtime = cur_mtime
+                    self._reload_daemon_config()
+                    if cmd_act == "arm" and not self.engine.armed and self._any_slot_configured():
+                        self.engine.arm()
+                        last_mtime = self.config_path.stat().st_mtime_ns if self.config_path.is_file() else 0
+                    write_daemon_state(self.data_dir, self._collect_daemon_snapshot(started_at))
+                    last_hb = time.time()
+                elif (time.time() - last_hb) >= 1.6:
+                    write_daemon_state(self.data_dir, self._collect_daemon_snapshot(started_at))
+                    last_hb = time.time()
+        finally:
+            self.stop_listeners()
+            clear_daemon_state(self.data_dir, expected_pid=os.getpid())
+            self.engine.log(f"[DAEMON] Background daemon stopped (PID #{os.getpid()}).")
         return 0
 
     def run_headless(self, *, force_arm: bool = False) -> int:
@@ -1487,9 +1920,31 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to config.json (default: ~/.luxbot/config.json)",
     )
     parser.add_argument(
+        "--bg",
+        "--daemon",
+        dest="bg",
+        action="store_true",
+        help="Start LuxBot detached in the background (safe to close terminal)",
+    )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop a running LuxBot background daemon",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show background daemon status, balances, and recent logs",
+    )
+    parser.add_argument(
+        "--daemon-worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--headless",
         action="store_true",
-        help="Run without interactive prompt (for systemd / VPS / Docker)",
+        help="Run without interactive prompt in current foreground session (for systemd / Docker)",
     )
     parser.add_argument(
         "--arm",
@@ -1508,14 +1963,67 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     cfg_path = Path(args.config).expanduser().resolve() if args.config else default_config_path()
+    data_dir = cfg_path.parent
+    cur_cfg = load_config(cfg_path)
+    is_vi = str(cur_cfg.get("lang") or "").strip().lower() == "vi"
+
+    if args.daemon_worker:
+        app_w = LuxBotApp(cfg_path)
+        return app_w.run_daemon_worker(force_arm=bool(args.arm))
+
+    if args.stop:
+        was_run, pid_s = stop_background_daemon(data_dir)
+        if was_run:
+            msg_s = f"Đã dừng tiến trình LuxBot chạy nền (PID #{pid_s})." if is_vi else f"Stopped LuxBot background daemon (PID #{pid_s})."
+            print(f"  {GREEN}✓ {msg_s}{RESET}")
+        else:
+            msg_s = "LuxBot hiện không có tiến trình nào đang chạy nền." if is_vi else "No LuxBot background daemon is currently running."
+            print(f"  {YELLOW}○ {msg_s}{RESET}")
+        return 0
+
+    if args.status:
+        app_st = LuxBotApp(cfg_path)
+        bg_st = get_daemon_state(data_dir)
+        print()
+        if bg_st is not None:
+            pid_b = int(bg_st.get("pid") or 0)
+            up_b = format_uptime(bg_st.get("started_at"), vi=is_vi)
+            print(f"  {GREEN}● {'LuxBot đang CHẠY NỀN' if is_vi else 'LuxBot BACKGROUND DAEMON ACTIVE'}{RESET} · PID #{pid_b} · {'đã chạy' if is_vi else 'uptime'} {up_b}")
+        else:
+            print(f"  {YELLOW}○ {'Chạy nền: Đang tắt' if is_vi else 'Background daemon: Stopped'}{RESET}")
+        print(app_st.render_dashboard_text(probe_live=True))
+        return 0
+
     if args.update:
-        cur_cfg = load_config(cfg_path)
-        is_vi = str(cur_cfg.get("lang") or "").strip().lower() == "vi"
+        was_bg_upd = get_daemon_state(data_dir) is not None
+        if was_bg_upd:
+            stop_background_daemon(data_dir)
         ok, _changed, msg = self_update(vi=is_vi)
+        if was_bg_upd:
+            ok_bg, pid_bg, _t = start_background_daemon(cfg_path)
+            if ok_bg:
+                extra = f" (Đã khởi động lại chạy nền PID #{pid_bg})" if is_vi else f" (Restarted background daemon PID #{pid_bg})"
+                msg += extra
         color = GREEN if ok else RED
         mark = "✓" if ok else "×"
         print(f"  {color}{mark} {msg}{RESET}")
         return 0 if ok else 1
+
+    if args.bg:
+        ok_b, pid_b, tag_b = start_background_daemon(cfg_path, force_arm=bool(args.arm))
+        if not ok_b:
+            err_b = f"Không khởi động được chạy nền ({tag_b})." if is_vi else f"Failed to start background daemon ({tag_b})."
+            print(f"  {RED}× {err_b}{RESET}")
+            return 1
+        app_tmp = LuxBotApp(cfg_path)
+        print()
+        if tag_b == "already_running":
+            already_m = f"LuxBot đã đang chạy nền sẵn (PID #{pid_b})." if is_vi else f"LuxBot is already running in the background (PID #{pid_b})."
+            print(f"  {BRIGHT_CYAN}● {already_m}{RESET}")
+        for ln in app_tmp._format_bg_detach_banner(pid_b):
+            print(ln)
+        print()
+        return 0
 
     app = LuxBotApp(cfg_path)
     if args.headless:

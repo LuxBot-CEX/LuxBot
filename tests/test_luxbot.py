@@ -489,6 +489,87 @@ class LuxBotStandaloneTests(unittest.TestCase):
                     for ln in [strip_ansi(x) for x in rendered.splitlines() if strip_ansi(x).startswith(("╭", "│", "╰"))]:
                         self.assertEqual(visible_len(ln), w_test, f"Width mismatch ({lang}, w={w_test}): {ln!r}")
 
+    def test_background_daemon_lifecycle_and_live_attach(self) -> None:
+        import socket
+        import tempfile
+        import time
+        import urllib.request
+        from pathlib import Path
+
+        from luxbot.cli import LuxBotApp
+        from luxbot.daemon import (
+            get_daemon_state,
+            is_pid_alive,
+            read_persistent_logs,
+            start_background_daemon,
+            stop_background_daemon,
+        )
+        from luxbot.paths import default_config, save_config
+        from luxbot.ui import strip_ansi, visible_len
+
+        # Pick an ephemeral free loopback port for the daemon's webhook listener
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg = default_config()
+            cfg["lang"] = "vi"
+            cfg["source"]["webhook_enabled"] = True
+            cfg["source"]["webhook_host"] = "127.0.0.1"
+            cfg["source"]["webhook_port"] = free_port
+            cfg["source"]["webhook_secret"] = "bgsec123"
+            save_config(cfg, cfg_path)
+
+            ok, pid, tag = start_background_daemon(cfg_path, wait_sec=5.0)
+            self.assertTrue(ok, f"Daemon failed to start: {tag}")
+            self.assertGreater(pid, 0)
+            try:
+                self.assertTrue(is_pid_alive(pid))
+                st = get_daemon_state(cfg_path.parent)
+                self.assertIsNotNone(st)
+                assert st is not None
+                self.assertEqual(int(st["pid"]), pid)
+                self.assertTrue(st.get("webhook_running"))
+
+                # Foreground TUI attaching to the same config must NOT open a conflicting duplicate listener
+                app = LuxBotApp(cfg_path)
+                app.start_listeners()
+                self.assertIsNone(app.webhook)
+                self.assertIsNone(app.stream)
+
+                # Send a real signed POST to the detached background daemon's webhook port
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{free_port}/webhook",
+                    data=b'{"event":"ping"}',
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer bgsec123"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Wait briefly for daemon heartbeat snapshot & verify dashboard box alignment
+                time.sleep(1.8)
+                for lang in ("vi", "en"):
+                    app.cfg["lang"] = lang
+                    for w_test in (118, 84):
+                        rendered = app.render_dashboard_text(probe_live=False, width=w_test, height=28)
+                        plain = strip_ansi(rendered)
+                        self.assertIn(f"#{pid}", plain)
+                        for ln in [strip_ansi(x) for x in rendered.splitlines() if strip_ansi(x).startswith(("╭", "│", "╰"))]:
+                            self.assertEqual(visible_len(ln), w_test, f"BG width mismatch ({lang}, w={w_test}): {ln!r}")
+
+                logs = read_persistent_logs(cfg_path.parent, limit=20)
+                self.assertTrue(any("[DAEMON]" in ln for ln in logs), f"Missing daemon log: {logs}")
+            finally:
+                was_run, stopped_pid = stop_background_daemon(cfg_path.parent, timeout_sec=4.0)
+
+            self.assertTrue(was_run)
+            self.assertEqual(stopped_pid, pid)
+            self.assertFalse(is_pid_alive(pid))
+            self.assertIsNone(get_daemon_state(cfg_path.parent))
+
 
 if __name__ == "__main__":
     unittest.main()
