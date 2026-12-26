@@ -402,8 +402,8 @@ class LuxBotApp:
             pos_cap = f"Tối đa {lim.max_positions} vị thế" if lim.max_positions > 0 else "Không giới hạn vị thế"
             exit_s = "Bật" if src.get("close_on_exit_signal") else "Tắt"
             sz_rows = [
-                f"   Vốn: {WHITE}{cap_desc}{RESET}  {GRAY}·{RESET}  Rủi ro: {WHITE}{risk_desc}{RESET}  {GRAY}·{RESET}  Đòn bẩy: {WHITE}{lev_desc}{RESET}",
-                f"   Bảo vệ: {GREEN}SL trước{RESET}  {GRAY}·{RESET}  Trượt: {WHITE}{slip_desc}{RESET}  {GRAY}·{RESET}  {pos_cap}  {GRAY}·{RESET}  Đóng thoát: {exit_s}",
+                f"   Vốn: {WHITE}{cap_desc}{RESET} {GRAY}·{RESET} Rủi ro: {WHITE}{risk_desc}{RESET} {GRAY}·{RESET} Đòn bẩy: {WHITE}{lev_desc}{RESET}",
+                f"   Bảo vệ: {GREEN}SL trước{RESET} {GRAY}·{RESET} Trượt: {WHITE}{slip_desc}{RESET} {GRAY}·{RESET} {pos_cap} {GRAY}·{RESET} Đóng thoát: {exit_s}",
             ]
         else:
             cap_desc = (
