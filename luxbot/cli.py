@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Interactive CLI/TUI, self-updater, and headless runner for LuxBot."""
+"""Interactive TUI/CLI, first-run onboarding, self-updater, and headless runner for LuxBot."""
 
 import argparse
 import getpass
@@ -36,49 +36,58 @@ from luxbot.sizing import (
     Limits,
     SizingConfig,
 )
-
-BOLD = "\033[1m"
-DIM = "\033[2m"
-GREEN = "\033[32m"
-YELLOW = "\033[33m"
-RED = "\033[31m"
-CYAN = "\033[36m"
-RESET = "\033[0m"
+from luxbot.ui import (
+    BOLD,
+    BRIGHT_CYAN,
+    CYAN,
+    DIM,
+    GRAY,
+    GREEN,
+    RED,
+    RESET,
+    WHITE,
+    YELLOW,
+    clear_screen,
+    enable_vt_mode,
+    pick_option,
+    render_box,
+    split_left_right,
+    term_width,
+)
 
 GITHUB_ZIP_URL = "https://github.com/LuxBot-CEX/LuxBot/archive/refs/heads/main.zip"
 
 SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
-    ("/api", "Configure Binance Futures Live or Demo API keys"),
-    ("/source", "Configure outbound SSE/WS stream & local HTTP webhook"),
-    ("/position", "Configure position sizing, leverage, slippage & risk caps"),
-    ("/arm", "Enable live/demo order execution"),
-    ("/disarm", "Pause order execution (keep signal listeners active)"),
-    ("/test", "Dry-run a JSON signal against current sizing & exchange filters"),
-    ("/status", "Refresh exchange wallet balance, positions & listener status"),
-    ("/logs", "Display recent execution activity"),
+    ("/api", "Connect Binance Futures Live or Demo API keys"),
+    ("/source", "Configure SSE / WebSocket stream or local Webhook"),
+    ("/position", "Configure capital, SL risk, leverage & slippage guard"),
+    ("/arm", "Enable automatic order execution"),
+    ("/disarm", "Pause order execution (keep listeners running)"),
+    ("/test", "Dry-run a JSON signal without placing any order"),
+    ("/status", "Refresh exchange wallet balance, positions & listeners"),
+    ("/logs", "Show recent execution activity logs"),
     ("/lang", "Switch interface language (English / Tiếng Việt)"),
     ("/update", "Update LuxBot to the latest release from GitHub"),
-    ("/help", "Show all slash commands"),
     ("/quit", "Stop listeners and exit LuxBot"),
 )
 
 SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
-    ("/api", "Cấu hình khóa API Binance Futures (Sàn thật hoặc Demo)"),
-    ("/source", "Cấu hình nguồn nhận tín hiệu (SSE/WS Stream & Local Webhook)"),
-    ("/position", "Cấu hình vốn, rủi ro chạm SL, đòn bẩy, chống trượt giá IOC"),
+    ("/api", "Gắn khóa API Binance Futures (Sàn thật hoặc Demo)"),
+    ("/source", "Cài đặt nguồn nhận tín hiệu (Stream SSE/WS hoặc Webhook)"),
+    ("/position", "Cài đặt vốn, rủi ro chạm SL, đòn bẩy & giới hạn trượt giá"),
     ("/arm", "Bật chế độ tự động đặt lệnh lên sàn"),
     ("/disarm", "Tạm dừng đặt lệnh (vẫn giữ kết nối lắng nghe tín hiệu)"),
-    ("/test", "Chạy thử gói JSON để kiểm tra khối lượng & bộ lọc sàn (không gửi lệnh)"),
+    ("/test", "Chạy thử gói JSON để kiểm tra khối lượng (không gửi lệnh)"),
     ("/status", "Làm mới số dư ví, vị thế đang mở và trạng thái kết nối"),
-    ("/logs", "Xem nhật ký thực thi gần nhất"),
-    ("/lang", "Chuyển ngôn ngữ hiển thị (Tiếng Việt / English)"),
+    ("/logs", "Xem nhật ký hoạt động chi tiết"),
+    ("/lang", "Đổi ngôn ngữ hiển thị (Tiếng Việt / English)"),
     ("/update", "Cập nhật LuxBot bản mới nhất từ GitHub"),
-    ("/help", "Hiển thị danh sách lệnh `/`"),
     ("/quit", "Ngắt kết nối và thoát LuxBot"),
 )
 
 
 def _ensure_utf8_stdio() -> None:
+    enable_vt_mode()
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
@@ -88,13 +97,13 @@ def _ensure_utf8_stdio() -> None:
                 pass
 
 
-def _mask_key(val: str) -> str:
+def _mask_key(val: str, *, empty_label: str = "not set") -> str:
     s = (val or "").strip()
     if not s:
-        return "(not set)"
+        return empty_label
     if len(s) <= 8:
         return "****"
-    return f"{s[:4]}...{s[-4:]}"
+    return f"{s[:4]}…{s[-4:]}"
 
 
 def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
@@ -158,7 +167,7 @@ def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
             if src_m.is_file():
                 shutil.copy2(src_m, target_root / meta)
 
-        return True, f"Updated LuxBot files in {target_root}. Restart `luxbot` to load new code."
+        return True, f"Updated LuxBot in {target_root}. Restart `luxbot` to load the latest version."
     except Exception as exc:
         return False, f"Update failed: {exc}"
     finally:
@@ -171,6 +180,7 @@ class LuxBotApp:
         self.data_dir = config_path.parent
         self.cfg = load_config(config_path)
         self._print_lock = threading.Lock()
+        self._notice: tuple[str, str] | None = None  # (kind: ok|warn|err, text)
         self.engine = ExecutionEngine(
             self.cfg,
             data_dir=self.data_dir,
@@ -184,24 +194,44 @@ class LuxBotApp:
     def is_vi(self) -> bool:
         return str(self.cfg.get("lang") or "en").strip().lower() == "vi"
 
+    def _set_notice(self, kind: str, text: str) -> None:
+        self._notice = (kind, text) if text else None
+
     def _slash_palette(self) -> str:
         cmds = SLASH_COMMANDS_VI if self.is_vi else SLASH_COMMANDS_EN
         title = "Bảng lệnh LuxBot" if self.is_vi else "LuxBot Commands"
-        lines = [f"{DIM}┌── {title} {'─' * max(1, 63 - len(title))}┐{RESET}"]
-        for cmd, desc in cmds:
-            lines.append(f"  {CYAN}{cmd:<11}{RESET} {desc}")
-        lines.append(f"{DIM}└─────────────────────────────────────────────────────────────────────┘{RESET}")
-        return "\n".join(lines)
+        w = term_width()
+        rows = [f"{BRIGHT_CYAN}{cmd:<11}{RESET} {desc}" for cmd, desc in cmds]
+        return render_box(rows, title=title, width=w, border_color=CYAN)
 
     def _async_log(self, line: str) -> None:
         with self._print_lock:
-            sys.stdout.write(f"\r\033[2K{line}\n")
+            sys.stdout.write(f"\r\033[2K  {DIM}{line}{RESET}\n")
             sys.stdout.flush()
+
+    def ensure_first_run_language(self) -> None:
+        """If no language is saved yet, show a clean first-run language picker before entering main UI."""
+        cur = str(self.cfg.get("lang") or "").strip().lower()
+        if cur in ("vi", "en"):
+            return
+        idx = pick_option(
+            header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}v{__version__}{RESET}",
+            header_right=f"{GRAY}CEX Futures Execution Client{RESET}",
+            prompt_title="Chọn ngôn ngữ hiển thị  /  Choose interface language",
+            options=[
+                ("Tiếng Việt", "Giao diện & hướng dẫn bằng tiếng Việt"),
+                ("English", "English terminal interface & prompts"),
+            ],
+            hint="↑ / ↓ hoặc bấm phím 1 / 2 rồi nhấn Enter  ·  Arrows or 1 / 2 + Enter",
+            default_index=0,
+        )
+        self.cfg["lang"] = "vi" if idx == 0 else "en"
+        save_config(self.cfg, self.config_path)
 
     def start_listeners(self) -> None:
         self.stop_listeners()
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
-        if bool(src.get("webhook_enabled", True)):
+        if bool(src.get("webhook_enabled", False)):
             self.webhook = LocalWebhookServer(
                 host=str(src.get("webhook_host") or "127.0.0.1"),
                 port=int(src.get("webhook_port") or 8788),
@@ -210,13 +240,13 @@ class LuxBotApp:
                 on_log=self.engine.log,
             )
             if self.webhook.start():
-                auth_tag = "HMAC/Bearer ON" if self.webhook.secret else "no-secret (local only)"
+                auth_tag = "HMAC/Bearer ON" if self.webhook.secret else "loopback only"
                 self.engine.log(
                     f"[WEBHOOK] Listening on http://{self.webhook.host}:{self.webhook.port}/webhook ({auth_tag})"
                 )
 
         stream_url = str(src.get("stream_url") or "").strip()
-        if bool(src.get("stream_enabled")) and stream_url:
+        if bool(src.get("stream_enabled", False)) and stream_url:
             self.stream = SignalStreamClient(
                 url=stream_url,
                 api_key=str(src.get("stream_api_key") or ""),
@@ -235,63 +265,132 @@ class LuxBotApp:
             self.webhook = None
         self.engine.stop_watchdog()
 
-    def print_dashboard(self, *, probe_live: bool = True) -> None:
+    def render_dashboard_text(self, *, probe_live: bool = True, width: int | None = None) -> str:
         vi = self.is_vi
+        w = width if width is not None else term_width()
+        inner = w - 4
+
         ex = self.cfg.get("exchange") if isinstance(self.cfg.get("exchange"), dict) else {}
         src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
         sz = SizingConfig.from_dict(self.cfg.get("sizing"))
         lim = Limits.from_dict(self.cfg.get("limits"))
 
+        has_api = bool(str(ex.get("api_key") or "").strip() and str(ex.get("api_secret") or "").strip())
+        has_stream = bool(src.get("stream_enabled") and str(src.get("stream_url") or "").strip())
+        has_webhook = bool(src.get("webhook_enabled"))
+        has_source = has_stream or has_webhook
+
+        # ── Header Card ──
+        subtitle = "Trình thực thi Futures cục bộ" if vi else "Local CEX Futures Execution Client"
+        head_left = f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}v{__version__}{RESET}  {DIM}·  {subtitle}{RESET}"
+        if self.engine.armed:
+            arm_badge = f"{GREEN}{BOLD}[ ● {'Đang bật đặt lệnh' if vi else 'ARMED'} ]{RESET}"
+        else:
+            arm_badge = f"{YELLOW}{BOLD}[ ○ {'Đang tắt đặt lệnh' if vi else 'DISARMED'} ]{RESET}"
+        head_box = render_box(
+            [split_left_right(head_left, arm_badge, inner)],
+            width=w,
+            border_color=CYAN if self.engine.armed else GRAY,
+        )
+
+        # ── Card 1: Exchange Connection ──
         v_name = venue_label(ex.get("venue"))
         note = str(ex.get("note") or "").strip()
-        v_full = f"{v_name} ({note})" if note else v_name
-
-        wallet_txt = "—"
-        pos_txt = "—"
-        api_status = _mask_key(str(ex.get("api_key") or ""))
-        if probe_live and str(ex.get("api_key") or "").strip():
-            st, detail = probe_exchange_api(self.cfg, timeout=5.0)
-            if st == "ok":
-                ok_word = "Đã kết nối" if vi else "Connected"
-                api_status = f"{GREEN}{ok_word}{RESET} ({_mask_key(str(ex.get('api_key') or ''))})"
-                bal = self.engine.exchange.get_available_balance(asset="USDT")
-                if bal.get("ok"):
-                    if vi:
-                        wallet_txt = (
-                            f"Ví {float(bal.get('wallet') or 0):,.2f} USDT · "
-                            f"Khả dụng {float(bal.get('available') or 0):,.2f} USDT"
-                        )
-                    else:
-                        wallet_txt = (
-                            f"Wallet {float(bal.get('wallet') or 0):,.2f} USDT · "
-                            f"Available {float(bal.get('available') or 0):,.2f} USDT"
-                        )
-                snap_fn = getattr(self.engine.exchange, "open_position_snapshot", None)
-                snap = snap_fn() if callable(snap_fn) else None
-                if isinstance(snap, dict):
-                    cap = f"/{lim.max_positions}" if lim.max_positions > 0 else ""
-                    syms = ", ".join(snap.get("symbols") or [])
-                    pos_txt = f"{snap.get('count', 0)}{cap}" + (f" ({syms})" if syms else "")
+        v_full = f"{v_name} · {note}" if note else v_name
+        ex_rows: list[str] = []
+        if not has_api:
+            ex_rows.append(
+                f"{YELLOW}!{RESET}  {'Chưa kết nối sàn giao dịch' if vi else 'Exchange API not configured'}"
+                f"  {DIM}→ {'Gõ /api để gắn khóa Binance Futures (Thật / Demo)' if vi else 'Type /api to add Binance Futures (Live / Demo)'}{RESET}"
+            )
+        else:
+            masked = _mask_key(str(ex.get("api_key") or ""))
+            wallet_line = ""
+            if probe_live:
+                st, detail = probe_exchange_api(self.cfg, timeout=5.0)
+                if st == "ok":
+                    ex_rows.append(
+                        f"{GREEN}●{RESET}  {BOLD}{WHITE}{v_full}{RESET}  {GREEN}{'Đã kết nối' if vi else 'Connected'}{RESET}  {GRAY}({masked}){RESET}"
+                    )
+                    bal = self.engine.exchange.get_available_balance(asset="USDT")
+                    bal_parts: list[str] = []
+                    if bal.get("ok"):
+                        if vi:
+                            bal_parts.append(f"Ví {WHITE}{float(bal.get('wallet') or 0):,.2f} USDT{RESET}")
+                            bal_parts.append(f"Khả dụng {GREEN}{float(bal.get('available') or 0):,.2f} USDT{RESET}")
+                        else:
+                            bal_parts.append(f"Wallet {WHITE}{float(bal.get('wallet') or 0):,.2f} USDT{RESET}")
+                            bal_parts.append(f"Available {GREEN}{float(bal.get('available') or 0):,.2f} USDT{RESET}")
+                    snap_fn = getattr(self.engine.exchange, "open_position_snapshot", None)
+                    snap = snap_fn() if callable(snap_fn) else None
+                    if isinstance(snap, dict):
+                        cap = f"/{lim.max_positions}" if lim.max_positions > 0 else ""
+                        syms = ", ".join(snap.get("symbols") or [])
+                        lbl = "Vị thế mở" if vi else "Open"
+                        pos_s = f"{lbl} {WHITE}{snap.get('count', 0)}{cap}{RESET}" + (f" ({syms})" if syms else "")
+                        bal_parts.append(pos_s)
+                    if bal_parts:
+                        wallet_line = "   " + f"  {GRAY}·{RESET}  ".join(bal_parts)
+                else:
+                    ex_rows.append(
+                        f"{RED}×{RESET}  {BOLD}{v_full}{RESET}  {RED}{detail}{RESET}  {GRAY}({masked}){RESET}"
+                    )
             else:
-                api_status = f"{RED}{detail}{RESET}"
+                ex_rows.append(
+                    f"{GREEN}●{RESET}  {BOLD}{WHITE}{v_full}{RESET}  {GRAY}({masked}){RESET}"
+                )
+            if wallet_line:
+                ex_rows.append(wallet_line)
 
-        wh_txt = f"{DIM}OFF{RESET}"
-        if self.webhook and self.webhook.running:
-            sec_mode = "HMAC/Bearer" if self.webhook.secret else ("nội bộ 127.0.0.1" if vi else "unauthenticated loopback")
-            wh_txt = f"{GREEN}http://{self.webhook.host}:{self.webhook.port}/webhook{RESET} ({sec_mode})"
+        # ── Card 2: Signal Sources ──
+        src_rows: list[str] = []
+        if not has_source:
+            src_rows.append(
+                f"{YELLOW}!{RESET}  {'Chưa cấu hình nguồn nhận tín hiệu' if vi else 'No signal source configured'}"
+                f"  {DIM}→ {'Gõ /source để nối Stream (SSE/WS) hoặc Webhook' if vi else 'Type /source for SSE/WS stream or Webhook'}{RESET}"
+            )
+        else:
+            if has_stream:
+                if self.stream and self.stream.connected:
+                    st_lbl = f"{GREEN}{'Đã kết nối' if vi else 'Connected'}{RESET}"
+                    st_icon = f"{GREEN}●{RESET}"
+                else:
+                    st_lbl = f"{YELLOW}{self.stream.state if self.stream else ('Đang nối' if vi else 'Connecting')}{RESET}"
+                    st_icon = f"{YELLOW}…{RESET}"
+                src_rows.append(
+                    f"{st_icon}  {'Luồng Stream' if vi else 'Stream In   '} : {st_lbl}  {DIM}{src.get('stream_url')}{RESET}"
+                )
+            else:
+                src_rows.append(
+                    f"{GRAY}○  {'Luồng Stream' if vi else 'Stream In   '} : {'Chưa bật' if vi else 'Off'}{RESET}"
+                )
 
-        st_txt = f"{DIM}OFF{RESET}"
-        if self.stream:
-            color = GREEN if self.stream.connected else YELLOW
-            st_txt = f"{color}{self.stream.state}{RESET} · {self.stream.url}"
-        elif bool(src.get("stream_enabled")) and src.get("stream_url"):
-            st_txt = f"{YELLOW}configured{RESET} · {src.get('stream_url')}"
+            if has_webhook:
+                if self.webhook and self.webhook.running:
+                    sec_s = (
+                        ("HMAC/Bearer đã bật" if vi else "HMAC/Bearer ON")
+                        if self.webhook.secret
+                        else ("nội bộ không khóa" if vi else "loopback only")
+                    )
+                    src_rows.append(
+                        f"{GREEN}●{RESET}  {'Webhook nhận' if vi else 'Webhook In  '} : {GREEN}http://{self.webhook.host}:{self.webhook.port}/webhook{RESET}  {DIM}({sec_s}){RESET}"
+                    )
+                else:
+                    err = self.webhook.last_error if self.webhook else ""
+                    src_rows.append(
+                        f"{RED}×{RESET}  {'Webhook nhận' if vi else 'Webhook In  '} : {RED}{err or ('Chưa khởi động' if vi else 'Not running')}{RESET}"
+                    )
+            else:
+                src_rows.append(
+                    f"{GRAY}○  {'Webhook nhận' if vi else 'Webhook In  '} : {'Chưa bật' if vi else 'Off'}{RESET}"
+                )
 
+        # ── Card 3: Sizing & Protection ──
         if vi:
             cap_desc = (
-                f"Khả dụng × {sz.avail_pct:g}%"
+                f"{sz.avail_pct:g}% số dư khả dụng"
                 if sz.capital_source == CAPITAL_AVAILABLE
-                else f"Cố định {sz.equity:,.2f} USDT"
+                else f"Cố định {sz.equity:,.0f} USDT"
             )
             risk_desc = (
                 f"Lỗ SL {sz.risk_pct:g}% vốn"
@@ -299,47 +398,101 @@ class LuxBotApp:
                 else f"Lỗ SL {sz.risk_usd:,.2f} USDT"
             )
             lev_desc = "Tối đa sàn" if sz.leverage_mode == "max" else f"{sz.leverage:g}x"
-            slip_desc = f"LIMIT IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market (tắt giới hạn trượt)"
-            arm_badge = (
-                f"{GREEN}{BOLD}● ĐANG BẬT ĐẶT LỆNH{RESET}"
-                if self.engine.armed
-                else f"{YELLOW}{BOLD}○ ĐANG TẮT ĐẶT LỆNH (CHỈ NGHE){RESET}"
-            )
-            subtitle = "Trình thực thi Futures cục bộ"
-            hint = "Gõ `/` để mở bảng lệnh, `/lang` đổi ngôn ngữ, hoặc `/help`."
+            slip_desc = f"IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market (không giới hạn)"
+            pos_cap = f"Tối đa {lim.max_positions} vị thế" if lim.max_positions > 0 else "Không giới hạn vị thế"
+            exit_s = "Bật" if src.get("close_on_exit_signal") else "Tắt"
+            sz_rows = [
+                f"   Vốn: {WHITE}{cap_desc}{RESET}  {GRAY}·{RESET}  Rủi ro: {WHITE}{risk_desc}{RESET}  {GRAY}·{RESET}  Đòn bẩy: {WHITE}{lev_desc}{RESET}",
+                f"   Bảo vệ: {GREEN}Đặt SL trước{RESET}  {GRAY}·{RESET}  Trượt giá: {WHITE}{slip_desc}{RESET}  {GRAY}·{RESET}  {pos_cap}  {GRAY}·{RESET}  Đóng theo tín hiệu thoát: {exit_s}",
+            ]
         else:
             cap_desc = (
-                f"Available × {sz.avail_pct:g}%"
+                f"{sz.avail_pct:g}% live available"
                 if sz.capital_source == CAPITAL_AVAILABLE
-                else f"Fixed {sz.equity:,.2f} USDT"
+                else f"Fixed {sz.equity:,.0f} USDT"
             )
             risk_desc = (
-                f"{sz.risk_pct:g}% capital at SL"
+                f"{sz.risk_pct:g}% at SL"
                 if sz.method == RISK_PCT
                 else f"{sz.risk_usd:,.2f} USDT at SL"
             )
             lev_desc = "Exchange Max" if sz.leverage_mode == "max" else f"{sz.leverage:g}x"
-            slip_desc = f"LIMIT IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market (no IOC cap)"
-            arm_badge = (
-                f"{GREEN}{BOLD}● ARMED — EXECUTING ORDERS{RESET}"
-                if self.engine.armed
-                else f"{YELLOW}{BOLD}○ DISARMED — OBSERVING ONLY{RESET}"
-            )
-            subtitle = "Local CEX Futures Execution Client"
-            hint = "Type `/` to open the command menu, `/lang` for EN/VI, or `/help`."
+            slip_desc = f"IOC ≤ {sz.max_slippage_pct:g}%" if sz.max_slippage_pct > 0 else "Market (no cap)"
+            pos_cap = f"Max {lim.max_positions} pos" if lim.max_positions > 0 else "Unlimited pos"
+            exit_s = "ON" if src.get("close_on_exit_signal") else "OFF"
+            sz_rows = [
+                f"   Capital: {WHITE}{cap_desc}{RESET}  {GRAY}·{RESET}  Risk: {WHITE}{risk_desc}{RESET}  {GRAY}·{RESET}  Leverage: {WHITE}{lev_desc}{RESET}",
+                f"   Guards : {GREEN}SL-First{RESET}  {GRAY}·{RESET}  Slippage: {WHITE}{slip_desc}{RESET}  {GRAY}·{RESET}  {pos_cap}  {GRAY}·{RESET}  Exit-Close: {exit_s}",
+            ]
 
-        print(f"\n{BOLD}═══════════════════════════════════════════════════════════════════════{RESET}")
-        print(f"  {BOLD}LuxBot v{__version__}{RESET} · {subtitle}   {arm_badge}")
-        print(f"{BOLD}═══════════════════════════════════════════════════════════════════════{RESET}")
-        print(f"  {'Sàn giao dịch' if vi else 'Exchange    '} : {BOLD}{v_full}{RESET} · {api_status}")
-        print(f"  {'Số dư ví     ' if vi else 'Balances    '} : {wallet_txt}")
-        print(f"  {'Vị thế mở    ' if vi else 'Positions   '} : {pos_txt}")
-        print(f"  {'Luồng Stream ' if vi else 'Stream In   '} : {st_txt}")
-        print(f"  {'Webhook nhận ' if vi else 'Webhook In  '} : {wh_txt}")
-        print(f"  {'Khối lượng   ' if vi else 'Sizing      '} : {cap_desc} · {risk_desc} · {'Đòn bẩy' if vi else 'Leverage'} {lev_desc}")
-        print(f"  {'Bảo vệ lệnh  ' if vi else 'Protection  '} : SL-First ON · {slip_desc} · Exit-Close {'ON' if src.get('close_on_exit_signal') else 'OFF'}")
-        print(f"  {'Tệp cấu hình ' if vi else 'Config File '} : {DIM}{self.config_path}{RESET}")
-        print(f"{DIM}  {hint}{RESET}\n")
+        status_lines = [
+            f"{BOLD}{CYAN}{'1. Kết nối sàn' if vi else '1. Exchange'}{RESET}  {GRAY}(/api){RESET}",
+            *ex_rows,
+            "",
+            f"{BOLD}{CYAN}{'2. Nguồn tín hiệu' if vi else '2. Signal Sources'}{RESET}  {GRAY}(/source){RESET}",
+            *src_rows,
+            "",
+            f"{BOLD}{CYAN}{'3. Khối lượng & Bảo vệ' if vi else '3. Sizing & Guards'}{RESET}  {GRAY}(/position){RESET}",
+            *sz_rows,
+        ]
+        status_box = render_box(
+            status_lines,
+            title="Tổng quan trạng thái" if vi else "System Overview",
+            width=w,
+            border_color=GRAY,
+        )
+
+        # ── Card 4: Quick Start Guide (when setup incomplete) OR Recent Activity ──
+        recent = self.engine.recent_logs(5)
+        if (not has_api or not has_source) and not recent:
+            if vi:
+                guide_rows = [
+                    f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET}  {BOLD}/api      {RESET} Gắn khóa API Binance Futures (nên thử Demo trước)",
+                    f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET}  {BOLD}/source   {RESET} Nối luồng Stream (SSE / WebSocket) hoặc bật Webhook cục bộ",
+                    f"  {BRIGHT_CYAN}3.{RESET}  {BOLD}/position {RESET} Chỉnh mức rủi ro & đòn bẩy — rồi gõ {BOLD}/arm{RESET} để bật đặt lệnh",
+                ]
+                bottom_box = render_box(guide_rows, title="Bắt đầu nhanh", width=w, border_color=CYAN)
+            else:
+                guide_rows = [
+                    f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET}  {BOLD}/api      {RESET} Connect Binance Futures Live or Demo API keys",
+                    f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET}  {BOLD}/source   {RESET} Connect an SSE / WebSocket stream or local Webhook",
+                    f"  {BRIGHT_CYAN}3.{RESET}  {BOLD}/position {RESET} Tune SL risk & leverage — then type {BOLD}/arm{RESET} to execute",
+                ]
+                bottom_box = render_box(guide_rows, title="Quick Start", width=w, border_color=CYAN)
+        else:
+            log_rows = (
+                [f"  {DIM}{row}{RESET}" for row in recent]
+                if recent
+                else [f"  {DIM}{'Chưa có hoạt động nào. Gõ /test để chạy thử gói JSON mẫu.' if vi else 'No activity yet. Type /test to dry-run a sample JSON signal.'}{RESET}"]
+            )
+            bottom_box = render_box(
+                log_rows,
+                title="Hoạt động gần đây" if vi else "Recent Activity",
+                width=w,
+                border_color=GRAY,
+            )
+
+        footer_parts: list[str] = []
+        if self._notice:
+            nk, nt = self._notice
+            nc = GREEN if nk == "ok" else (RED if nk == "err" else YELLOW)
+            mark = "✓" if nk == "ok" else ("×" if nk == "err" else "!")
+            footer_parts.append(f"  {nc}{mark} {nt}{RESET}")
+
+        hint_line = (
+            f"  {DIM}Gõ {RESET}{BRIGHT_CYAN}/{RESET}{DIM} để mở bảng lệnh · {RESET}{CYAN}/status{RESET}{DIM} làm mới · {RESET}{CYAN}/lang{RESET}{DIM} ngôn ngữ · {RESET}{CYAN}/quit{RESET}{DIM} thoát{RESET}"
+            if vi
+            else f"  {DIM}Type {RESET}{BRIGHT_CYAN}/{RESET}{DIM} for command menu · {RESET}{CYAN}/status{RESET}{DIM} refresh · {RESET}{CYAN}/lang{RESET}{DIM} language · {RESET}{CYAN}/quit{RESET}{DIM} exit{RESET}"
+        )
+        footer_parts.append(hint_line)
+
+        return "\n".join(["", head_box, status_box, bottom_box, "", *footer_parts, ""])
+
+    def paint_dashboard(self, *, probe_live: bool = True, clear: bool = True) -> None:
+        if clear:
+            clear_screen()
+        print(self.render_dashboard_text(probe_live=probe_live))
+        self._notice = None
 
     def _prompt(self, label: str, default: str = "") -> str:
         suffix = f" [{default}]" if default != "" else ""
@@ -349,41 +502,76 @@ class LuxBotApp:
     def cmd_lang(self, arg: str = "") -> None:
         choice = arg.strip().lower()
         if choice not in ("en", "vi"):
-            cur = "2" if self.is_vi else "1"
-            print(f"\n{BOLD}── Language / Ngôn ngữ ──{RESET}")
-            print("  1) English")
-            print("  2) Tiếng Việt")
-            sel = self._prompt("Select / Chọn (1 or 2)", cur)
-            choice = "vi" if sel == "2" else "en"
+            idx = pick_option(
+                header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}v{__version__}{RESET}",
+                header_right=f"{GRAY}Language / Ngôn ngữ{RESET}",
+                prompt_title="Chọn ngôn ngữ hiển thị  /  Choose interface language",
+                options=[
+                    ("Tiếng Việt", "Giao diện & hướng dẫn bằng tiếng Việt"),
+                    ("English", "English terminal interface & prompts"),
+                ],
+                hint="↑ / ↓ hoặc bấm 1 / 2 + Enter",
+                default_index=0 if self.is_vi else 1,
+            )
+            choice = "vi" if idx == 0 else "en"
         self.cfg["lang"] = choice
         save_config(self.cfg, self.config_path)
-        self.print_dashboard(probe_live=False)
+        self._set_notice("ok", "Đã chuyển ngôn ngữ sang Tiếng Việt." if choice == "vi" else "Interface language switched to English.")
+        self.paint_dashboard(probe_live=False, clear=True)
 
     def cmd_api(self) -> None:
         vi = self.is_vi
         ex = dict(self.cfg.get("exchange") or {})
         cur_venue = str(ex.get("venue") or VENUE_DEMO)
-        print(f"\n{BOLD}── {'Cấu hình khóa API Binance Futures' if vi else 'Configure Binance Futures API'} ──{RESET}")
-        print("  1) Binance Futures Live (https://fapi.binance.com)")
-        print("  2) Binance Futures Demo (https://demo-fapi.binance.com)")
-        default_choice = "2" if cur_venue == VENUE_DEMO else "1"
-        choice = self._prompt("Chọn sàn (1 hoặc 2)" if vi else "Select venue (1 or 2)", default_choice)
-        venue = VENUE_DEMO if choice == "2" else VENUE_LIVE
+        idx = pick_option(
+            header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /api{RESET}",
+            header_right=f"{GRAY}{'Kết nối Binance Futures' if vi else 'Binance Futures API'}{RESET}",
+            prompt_title="Chọn môi trường sàn giao dịch" if vi else "Select Binance Futures environment",
+            options=[
+                ("Binance Futures Demo", "Tài khoản thử nghiệm — demo-fapi.binance.com" if vi else "Paper funds — demo-fapi.binance.com"),
+                ("Binance Futures Live", "Tài khoản tiền thật — fapi.binance.com" if vi else "Real funds — fapi.binance.com"),
+                ("Quay lại màn hình chính" if vi else "Back to dashboard", ""),
+            ],
+            hint="↑ / ↓ hoặc bấm 1–3 + Enter" if vi else "Arrows or 1–3 + Enter",
+            default_index=0 if cur_venue == VENUE_DEMO else 1,
+        )
+        if idx == 2:
+            self.paint_dashboard(probe_live=False, clear=True)
+            return
+        venue = VENUE_DEMO if idx == 0 else VENUE_LIVE
 
-        note = self._prompt("Ghi chú tài khoản (tùy chọn)" if vi else "Account label / note (optional)", str(ex.get("note") or ""))
+        clear_screen()
+        w = min(74, term_width())
+        print()
+        print(
+            render_box(
+                [
+                    f"{BOLD}{WHITE}{venue_label(venue)}{RESET}",
+                    f"{DIM}{'Khóa API chỉ lưu cục bộ trên máy bạn (không gửi đi đâu ngoài Binance).' if vi else 'Keys stay strictly on this machine and only sign requests to Binance.'}{RESET}",
+                ],
+                title="Nhập khóa API" if vi else "Enter API Credentials",
+                width=w,
+                border_color=CYAN,
+            )
+        )
+        print()
+        note = self._prompt("Ghi chú tài khoản (tùy chọn)" if vi else "Account label (optional)", str(ex.get("note") or ""))
         api_key = self._prompt("API Key", "").strip()
         if not api_key:
-            print(f"  {YELLOW}{'Đã hủy (API Key để trống).' if vi else 'Canceled (API Key left blank).'}{RESET}")
+            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
+            self.paint_dashboard(probe_live=False, clear=True)
             return
-        api_secret = getpass.getpass("  API Secret (ẩn): " if vi else "  API Secret (hidden): ").strip()
+        api_secret = getpass.getpass("  API Secret (ẩn khi gõ): " if vi else "  API Secret (hidden): ").strip()
         if not api_secret:
-            print(f"  {YELLOW}{'Đã hủy (API Secret để trống).' if vi else 'Canceled (API Secret left blank).'}{RESET}")
+            self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
+            self.paint_dashboard(probe_live=False, clear=True)
             return
 
-        print("  Đang kiểm tra khóa trực tiếp với Binance (đối chiếu Live/Demo)..." if vi else "  Verifying key directly with Binance (Live/Demo cross-check)...")
+        print(f"\n  {DIM}{'Đang kiểm tra khóa trực tiếp với Binance (đối chiếu Live/Demo)...' if vi else 'Verifying credentials with Binance (Live/Demo cross-check)...'}{RESET}")
         ok, detail = verify_key_against_venues(api_key, api_secret, venue)
         if not ok:
-            print(f"  {RED}× {'Xác thực thất bại' if vi else 'Verification failed'}: {detail}{RESET}")
+            self._set_notice("err", f"{'Xác thực thất bại' if vi else 'Verification failed'}: {detail}")
+            self.paint_dashboard(probe_live=False, clear=True)
             return
 
         ex["adapter"] = "binance"
@@ -394,53 +582,90 @@ class LuxBotApp:
         self.cfg["exchange"] = ex
         save_config(self.cfg, self.config_path)
         self.engine.reload_exchange()
-        print(f"  {GREEN}✓ {'Đã lưu và xác thực' if vi else 'Saved and verified'} {detail} ({self.config_path}){RESET}")
+        self._set_notice("ok", f"{'Đã lưu & kết nối thành công' if vi else 'Saved & verified'}: {detail}")
+        self.paint_dashboard(probe_live=True, clear=True)
 
     def cmd_source(self) -> None:
         vi = self.is_vi
         src = dict(self.cfg.get("source") or {})
-        print(f"\n{BOLD}── {'Cấu hình Nguồn nhận tín hiệu' if vi else 'Configure Signal Sources'} ──{RESET}")
-        print("  [1] Outbound Stream (SSE https://... | WebSocket wss://...)")
-        en_stream = self._prompt(
-            "Bật kết nối Stream ra ngoài? (y/n)" if vi else "Enable outbound stream? (y/n)",
-            "y" if src.get("stream_enabled") else "n",
-        ).lower()
-        src["stream_enabled"] = en_stream.startswith("y")
-        if src["stream_enabled"]:
+        idx = pick_option(
+            header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /source{RESET}",
+            header_right=f"{GRAY}{'Nguồn tín hiệu JSON' if vi else 'JSON Signal Sources'}{RESET}",
+            prompt_title="Chọn cách LuxBot nhận tín hiệu" if vi else "Choose how LuxBot receives JSON signals",
+            options=[
+                ("Luồng Stream (SSE / WebSocket)" if vi else "Outbound Stream (SSE / WebSocket)", "Chủ động nối tới URL nguồn tín hiệu" if vi else "Connect out to an SSE or WebSocket URL"),
+                ("Máy chủ Webhook cục bộ (HTTP POST)" if vi else "Local HTTP Webhook Server", "Mở cổng cục bộ nhận gói JSON POST" if vi else "Listen locally on /webhook with HMAC/Bearer"),
+                ("Bật cả Stream + Webhook" if vi else "Enable both Stream & Webhook", "Chạy song song & tự lọc trùng signal_id" if vi else "Dual transport with automatic deduplication"),
+                ("Tắt tất cả nguồn nhận" if vi else "Disable all sources", ""),
+                ("Quay lại màn hình chính" if vi else "Back to dashboard", ""),
+            ],
+            hint="↑ / ↓ hoặc bấm 1–5 + Enter" if vi else "Arrows or 1–5 + Enter",
+            default_index=0,
+        )
+        if idx == 4:
+            self.paint_dashboard(probe_live=False, clear=True)
+            return
+
+        if idx == 3:
+            src["stream_enabled"] = False
+            src["webhook_enabled"] = False
+            self.cfg["source"] = src
+            save_config(self.cfg, self.config_path)
+            self.start_listeners()
+            self._set_notice("ok", "Đã tắt các nguồn nhận tín hiệu." if vi else "All signal sources disabled.")
+            self.paint_dashboard(probe_live=False, clear=True)
+            return
+
+        use_stream = idx in (0, 2)
+        use_wh = idx in (1, 2)
+        clear_screen()
+        w = min(74, term_width())
+        print()
+        print(
+            render_box(
+                [
+                    f"{BOLD}{WHITE}{'Thiết lập thông số kết nối' if vi else 'Configure Signal Connection'}{RESET}",
+                    f"{DIM}{'Nhấn Enter để giữ giá trị hiện tại trong ngoặc vuông [ ].' if vi else 'Press Enter to keep existing values shown in [ ].'}{RESET}",
+                ],
+                title="Nguồn tín hiệu (/source)" if vi else "Signal Source (/source)",
+                width=w,
+                border_color=CYAN,
+            )
+        )
+        print()
+
+        src["stream_enabled"] = use_stream
+        if use_stream:
             src["stream_url"] = self._prompt(
-                "Stream URL (SSE / WS)", str(src.get("stream_url") or "")
+                "URL luồng tín hiệu (SSE https://... hoặc WS wss://...)" if vi else "Stream URL (SSE https://... or WS wss://...)",
+                str(src.get("stream_url") or ""),
             )
-            masked_tok = _mask_key(str(src.get("stream_api_key") or ""))
-            prompt_tok = (
-                f"  Stream Bearer/API Key (ẩn, Enter để giữ {masked_tok}): "
+            masked_tok = _mask_key(str(src.get("stream_api_key") or ""), empty_label="chưa cài" if vi else "not set")
+            new_tok = getpass.getpass(
+                f"  API Key / Bearer Token (ẩn, Enter để giữ [{masked_tok}]): "
                 if vi
-                else f"  Stream Bearer/API Key (hidden, Enter to keep {masked_tok}): "
-            )
-            new_tok = getpass.getpass(prompt_tok).strip()
+                else f"  API Key / Bearer Token (hidden, Enter to keep [{masked_tok}]): "
+            ).strip()
             if new_tok:
                 src["stream_api_key"] = new_tok
 
-        print("\n  [2] Local HTTP Webhook Server (POST /webhook)")
-        en_wh = self._prompt(
-            "Bật máy chủ Webhook cục bộ? (y/n)" if vi else "Enable local HTTP webhook? (y/n)",
-            "y" if src.get("webhook_enabled", True) else "n",
-        ).lower()
-        src["webhook_enabled"] = en_wh.startswith("y")
-        if src["webhook_enabled"]:
+        src["webhook_enabled"] = use_wh
+        if use_wh:
             src["webhook_host"] = self._prompt(
-                "Bind host", str(src.get("webhook_host") or "127.0.0.1")
+                "Địa chỉ bind (mặc định 127.0.0.1)" if vi else "Bind host",
+                str(src.get("webhook_host") or "127.0.0.1"),
             )
             try:
                 src["webhook_port"] = int(
-                    self._prompt("Bind port", str(src.get("webhook_port") or 8788))
+                    self._prompt("Cổng lắng nghe (port)" if vi else "Bind port", str(src.get("webhook_port") or 8788))
                 )
             except ValueError:
                 src["webhook_port"] = 8788
-            masked_wh = _mask_key(str(src.get("webhook_secret") or ""))
+            masked_wh = _mask_key(str(src.get("webhook_secret") or ""), empty_label="không khóa" if vi else "none")
             wh_sec = getpass.getpass(
-                f"  Webhook Secret (ẩn, Enter giữ {masked_wh}, '-' để xóa): "
+                f"  Secret xác thực HMAC/Bearer (ẩn, Enter giữ [{masked_wh}], '-' để bỏ): "
                 if vi
-                else f"  Webhook HMAC/Bearer Secret (hidden, Enter to keep {masked_wh}, '-' to clear): "
+                else f"  Webhook HMAC/Bearer Secret (hidden, Enter to keep [{masked_wh}], '-' to clear): "
             ).strip()
             if wh_sec == "-":
                 src["webhook_secret"] = ""
@@ -450,7 +675,7 @@ class LuxBotApp:
         en_exit = self._prompt(
             "Tự đóng vị thế khi nhận tín hiệu thoát (tpsl.hit / close)? (y/n)"
             if vi
-            else "Close open position when an external exit/tpsl.hit signal arrives? (y/n)",
+            else "Close open position on external exit/tpsl.hit signal? (y/n)",
             "y" if src.get("close_on_exit_signal") else "n",
         ).lower()
         src["close_on_exit_signal"] = en_exit.startswith("y")
@@ -458,18 +683,33 @@ class LuxBotApp:
         self.cfg["source"] = src
         save_config(self.cfg, self.config_path)
         self.start_listeners()
-        print(f"  {GREEN}✓ {'Đã cập nhật và khởi động lại bộ nhận tín hiệu.' if vi else 'Signal sources updated and restarted.'}{RESET}")
+        self._set_notice("ok", "Đã lưu và khởi động lại bộ nhận tín hiệu." if vi else "Signal sources saved and started.")
+        self.paint_dashboard(probe_live=False, clear=True)
 
     def cmd_position(self) -> None:
         vi = self.is_vi
         sz = SizingConfig.from_dict(self.cfg.get("sizing"))
         lim = Limits.from_dict(self.cfg.get("limits"))
-        print(f"\n{BOLD}── {'Cấu hình Khối lượng & Quản trị rủi ro' if vi else 'Configure Position Sizing & Risk Guards'} ──{RESET}")
+        clear_screen()
+        w = min(74, term_width())
+        print()
+        print(
+            render_box(
+                [
+                    f"{BOLD}{WHITE}{'Cấu hình Khối lượng & Quản trị rủi ro' if vi else 'Position Sizing & Risk Guards'}{RESET}",
+                    f"{DIM}{'Nhấn Enter để giữ nguyên giá trị đang chọn trong ngoặc vuông [ ].' if vi else 'Press Enter to keep current values shown in [ ].'}{RESET}",
+                ],
+                title="Vị thế (/position)" if vi else "Position (/position)",
+                width=w,
+                border_color=CYAN,
+            )
+        )
+        print()
 
         cap_choice = self._prompt(
-            "Nguồn vốn: 1) % Số dư khả dụng thực tế  2) Vốn cố định USDT"
+            "Nguồn vốn: 1) % Số dư khả dụng  2) Vốn cố định USDT"
             if vi
-            else "Capital base: 1) Live Available USDT %  2) Fixed USDT",
+            else "Capital base: 1) Live Available %  2) Fixed USDT",
             "1" if sz.capital_source == CAPITAL_AVAILABLE else "2",
         )
         if cap_choice == "2":
@@ -479,26 +719,26 @@ class LuxBotApp:
             sz.capital_source = CAPITAL_AVAILABLE
             sz.avail_pct = max(
                 1.0,
-                min(100.0, float(self._prompt("% Số dư khả dụng dùng tính lệnh (1-100)" if vi else "Percent of available USDT to allocate (1-100)", f"{sz.avail_pct:g}"))),
+                min(100.0, float(self._prompt("% Số dư khả dụng phân bổ (1-100)" if vi else "Percent of available USDT (1-100)", f"{sz.avail_pct:g}"))),
             )
 
         m_choice = self._prompt(
-            "Rủi ro chạm SL: 1) Theo % vốn  2) Số tiền USDT cố định"
+            "Rủi ro chạm SL: 1) % vốn  2) Số USDT cố định"
             if vi
-            else "SL Risk mode: 1) % of capital lost at SL  2) Fixed USDT lost at SL",
+            else "SL Risk mode: 1) % of capital  2) Fixed USDT",
             "1" if sz.method == RISK_PCT else "2",
         )
         if m_choice == "2":
             sz.method = RISK_USD
-            sz.risk_usd = max(0.1, float(self._prompt("Mức lỗ tối đa khi chạm SL (USDT)" if vi else "Target loss at SL (USDT)", f"{sz.risk_usd:g}")))
+            sz.risk_usd = max(0.1, float(self._prompt("Mức lỗ tại SL (USDT)" if vi else "Loss at SL (USDT)", f"{sz.risk_usd:g}")))
         else:
             sz.method = RISK_PCT
-            sz.risk_pct = max(0.05, float(self._prompt("Mức lỗ tối đa khi chạm SL (%)" if vi else "Target loss at SL (%)", f"{sz.risk_pct:g}")))
+            sz.risk_pct = max(0.05, float(self._prompt("Mức lỗ tại SL (%)" if vi else "Loss at SL (%)", f"{sz.risk_pct:g}")))
 
         lev_choice = self._prompt(
-            "Đòn bẩy: 1) Tối đa theo từng mã trên sàn  2) Cố định tùy chỉnh"
+            "Đòn bẩy: 1) Tối đa theo mã trên sàn  2) Cố định tùy chỉnh"
             if vi
-            else "Leverage mode: 1) Exchange Max per symbol  2) Custom fixed leverage",
+            else "Leverage: 1) Exchange max per symbol  2) Custom fixed",
             "1" if sz.leverage_mode == "max" else "2",
         )
         if lev_choice == "2":
@@ -515,38 +755,43 @@ class LuxBotApp:
                     self._prompt(
                         "Giới hạn trượt giá vào lệnh % qua LIMIT IOC (0 = tắt)"
                         if vi
-                        else "Max entry slippage % via LIMIT IOC (0 = disable IOC cap)",
+                        else "Max entry slippage % via LIMIT IOC (0 = off)",
                         f"{sz.max_slippage_pct:g}",
                     )
                 ),
             ),
         )
         lim.max_positions = max(
-            0, int(self._prompt("Số vị thế mở đồng thời tối đa (0 = không giới hạn)" if vi else "Max concurrent open positions (0 = unlimited)", str(lim.max_positions)))
+            0, int(self._prompt("Số vị thế mở đồng thời tối đa (0 = không giới hạn)" if vi else "Max open positions (0 = unlimited)", str(lim.max_positions)))
         )
         lim.session_loss_usd = max(
-            0.0, float(self._prompt("Tự dừng khi lỗ phiên chạm USDT (0 = tắt)" if vi else "Session auto-stop loss in USDT (0 = off)", f"{lim.session_loss_usd:g}"))
+            0.0, float(self._prompt("Tự dừng khi lỗ phiên chạm USDT (0 = tắt)" if vi else "Session loss stop USDT (0 = off)", f"{lim.session_loss_usd:g}"))
         )
         lim.session_profit_usd = max(
-            0.0, float(self._prompt("Tự dừng khi lời phiên chạm USDT (0 = tắt)" if vi else "Session auto-stop profit in USDT (0 = off)", f"{lim.session_profit_usd:g}"))
+            0.0, float(self._prompt("Tự dừng khi lời phiên chạm USDT (0 = tắt)" if vi else "Session profit stop USDT (0 = off)", f"{lim.session_profit_usd:g}"))
         )
 
         self.cfg["sizing"] = sz.to_dict()
         self.cfg["limits"] = lim.to_dict()
         save_config(self.cfg, self.config_path)
-        print(f"  {GREEN}✓ {'Đã lưu thiết lập khối lượng & bảo vệ lệnh.' if vi else 'Position sizing & protection settings saved.'}{RESET}")
+        self._set_notice("ok", "Đã lưu cấu hình khối lượng & quản trị rủi ro." if vi else "Position sizing & protection saved.")
+        self.paint_dashboard(probe_live=False, clear=True)
 
     def cmd_arm(self) -> None:
         vi = self.is_vi
         ex = self.cfg.get("exchange") if isinstance(self.cfg.get("exchange"), dict) else {}
         if not str(ex.get("api_key") or "").strip():
-            print(f"  {RED}× {'Hãy cài đặt khóa API bằng `/api` trước khi bật đặt lệnh.' if vi else 'Configure an API key first with `/api` before arming.'}{RESET}")
+            self._set_notice("err", "Hãy gắn khóa API bằng /api trước khi bật đặt lệnh." if vi else "Configure an API key with /api before arming.")
+            self.paint_dashboard(probe_live=False, clear=True)
             return
         st, detail = probe_exchange_api(self.cfg, timeout=5.0)
         if st != "ok":
-            print(f"  {RED}× {'Kiểm tra API sàn thất bại' if vi else 'Exchange API check failed'}: {detail}{RESET}")
+            self._set_notice("err", f"{'Kiểm tra API sàn thất bại' if vi else 'Exchange API check failed'}: {detail}")
+            self.paint_dashboard(probe_live=False, clear=True)
             return
         self.engine.arm()
+        self._set_notice("ok", "Đã BẬT chế độ tự động đặt lệnh lên sàn." if vi else "Order execution ARMED.")
+        self.paint_dashboard(probe_live=True, clear=True)
 
     def cmd_test(self, arg: str = "") -> None:
         sample = (
@@ -554,22 +799,26 @@ class LuxBotApp:
             or '{"event":"action.triggered","symbol":"BTCUSDT","side":"LONG","entry_price":95000,"tp_pct":2.0,"sl_pct":1.0}'
         )
         res = self.engine.dry_run_signal(sample)
-        print(f"\n{BOLD}── Dry-Run Signal Check (No Order Sent) ──{RESET}")
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        title = "Chạy thử tín hiệu (không gửi lệnh lên sàn)" if self.is_vi else "Dry-Run Signal Simulation (No Order Sent)"
+        pretty = json.dumps(res, indent=2, ensure_ascii=False).splitlines()
+        print()
+        print(render_box(pretty, title=title, width=term_width(), border_color=CYAN))
+        print()
 
     def cmd_update(self) -> None:
-        print("  Downloading latest LuxBot from GitHub...")
+        vi = self.is_vi
+        print(f"  {DIM}{'Đang tải bản mới nhất từ GitHub…' if vi else 'Downloading latest release from GitHub…'}{RESET}")
         ok, msg = self_update()
-        color = GREEN if ok else RED
-        mark = "✓" if ok else "×"
-        print(f"  {color}{mark} {msg}{RESET}")
+        self._set_notice("ok" if ok else "err", msg)
+        self.paint_dashboard(probe_live=False, clear=True)
 
     def run_interactive(self) -> int:
+        self.ensure_first_run_language()
         self.start_listeners()
-        self.print_dashboard(probe_live=True)
+        self.paint_dashboard(probe_live=True, clear=True)
         while True:
             try:
-                line = read_line(f"{CYAN}luxbot>{RESET} ", on_slash=self._slash_palette)
+                line = read_line(f"  {BRIGHT_CYAN}{BOLD}luxbot{RESET} {GRAY}❯{RESET} ", on_slash=self._slash_palette)
             except (KeyboardInterrupt, EOFError):
                 print()
                 break
@@ -582,7 +831,9 @@ class LuxBotApp:
             if cmd in ("/quit", "/exit", "quit", "exit"):
                 break
             elif cmd in ("/help", "help", "/"):
+                print()
                 print(self._slash_palette())
+                print()
             elif cmd == "/api":
                 self.cmd_api()
             elif cmd == "/source":
@@ -593,24 +844,37 @@ class LuxBotApp:
                 self.cmd_arm()
             elif cmd == "/disarm":
                 self.engine.disarm("user /disarm command")
+                self._set_notice("warn", "Đã tạm dừng đặt lệnh (vẫn giữ lắng nghe tín hiệu)." if self.is_vi else "Order execution DISARMED.")
+                self.paint_dashboard(probe_live=False, clear=True)
             elif cmd == "/test":
                 self.cmd_test(rest)
             elif cmd == "/status":
-                self.print_dashboard(probe_live=True)
+                self.paint_dashboard(probe_live=True, clear=True)
             elif cmd == "/logs":
-                for row in self.engine.recent_logs(30):
-                    print(" ", row)
+                rows = self.engine.recent_logs(30) or [
+                    "Chưa có nhật ký hoạt động nào." if self.is_vi else "No activity logs yet."
+                ]
+                print()
+                print(render_box(rows, title="Nhật ký hoạt động" if self.is_vi else "Activity Logs", width=term_width(), border_color=GRAY))
+                print()
             elif cmd == "/lang":
                 self.cmd_lang(rest)
             elif cmd == "/update":
                 self.cmd_update()
             else:
-                print(f"  Unknown command `{cmd}`. Type `/help` to view commands.")
+                msg = (
+                    f"Không nhận diện được lệnh `{cmd}`. Gõ `/` để xem danh sách lệnh."
+                    if self.is_vi
+                    else f"Unknown command `{cmd}`. Type `/` to view available commands."
+                )
+                print(f"  {YELLOW}! {msg}{RESET}")
 
         self.stop_listeners()
         return 0
 
     def run_headless(self, *, force_arm: bool = False) -> int:
+        if not str(self.cfg.get("lang") or "").strip():
+            self.cfg["lang"] = "en"
         stop_event = threading.Event()
 
         def _on_sig(signum: int, frame: Any) -> None:
@@ -624,7 +888,7 @@ class LuxBotApp:
         if force_arm:
             self.engine.arm()
         self.start_listeners()
-        self.print_dashboard(probe_live=True)
+        print(self.render_dashboard_text(probe_live=True))
         self.engine.log("[HEADLESS] LuxBot daemon running. Press Ctrl+C to stop.")
         try:
             while not stop_event.wait(1.0):

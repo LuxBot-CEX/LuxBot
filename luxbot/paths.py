@@ -53,6 +53,7 @@ def lock_file_permissions(path: Path) -> None:
 
 def default_config() -> dict[str, Any]:
     return {
+        "lang": "",
         "armed": False,
         "exchange": {
             "adapter": "binance",
@@ -65,7 +66,7 @@ def default_config() -> dict[str, Any]:
             "stream_enabled": False,
             "stream_url": "",
             "stream_api_key": "",
-            "webhook_enabled": True,
+            "webhook_enabled": False,
             "webhook_host": "127.0.0.1",
             "webhook_port": 8788,
             "webhook_secret": "",

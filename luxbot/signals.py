@@ -322,7 +322,7 @@ class LocalWebhookServer:
         on_log: Callable[[str], None] | None = None,
     ) -> None:
         self.host = (host or "127.0.0.1").strip()
-        self.port = int(port or 8788)
+        self.port = 8788 if port is None else int(port)
         self.secret = (secret or "").strip()
         self.on_signal = on_signal
         self.on_log = on_log

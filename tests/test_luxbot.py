@@ -275,5 +275,27 @@ class LuxBotStandaloneTests(unittest.TestCase):
                 wh.stop()
 
 
+    def test_dashboard_alignment_and_first_run_defaults(self) -> None:
+        from luxbot.cli import LuxBotApp
+        from luxbot.ui import strip_ansi, visible_len
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "config.json"
+            app = LuxBotApp(cfg_p)
+            self.assertEqual(app.cfg.get("lang"), "")
+            self.assertFalse(app.cfg["source"]["webhook_enabled"])
+
+            for lang in ("vi", "en"):
+                app.cfg["lang"] = lang
+                txt = app.render_dashboard_text(probe_live=False, width=84)
+                box_lines = [strip_ansi(ln) for ln in txt.splitlines() if strip_ansi(ln).startswith(("╭", "│", "╰"))]
+                self.assertTrue(len(box_lines) >= 10)
+                for ln in box_lines:
+                    self.assertEqual(visible_len(ln), 84, f"Box line width mismatch ({lang}): {ln!r}")
+                if lang == "vi":
+                    self.assertNotIn("(not set)", txt)
+                    self.assertNotIn("Exit-Close", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

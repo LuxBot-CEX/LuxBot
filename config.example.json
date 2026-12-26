@@ -1,4 +1,5 @@
 {
+  "lang": "en",
   "armed": false,
   "exchange": {
     "venue": "binance_futures_demo",
@@ -10,7 +11,7 @@
     "stream_enabled": false,
     "stream_url": "",
     "stream_api_key": "",
-    "webhook_enabled": true,
+    "webhook_enabled": false,
     "webhook_host": "127.0.0.1",
     "webhook_port": 8788,
     "webhook_secret": "",
