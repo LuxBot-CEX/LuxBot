@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Báo cáo lỗ hổng bảo mật (Riêng tư) / Report a Security Vulnerability (Private)"
+    url: "https://github.com/LuxBot-CEX/LuxBot/security/advisories"
+    about: "Gửi riêng qua GitHub Security Advisories nếu liên quan đến khóa API, chữ ký Webhook hoặc rủi ro tài sản — không đăng công khai."

@@ -1,0 +1,88 @@
+name: "Báo lỗi / Bug Report"
+description: "Báo cáo lỗi cài đặt, kết nối sàn, nhận tín hiệu hoặc thực thi lệnh trên LuxBot / Report a bug or unexpected behavior"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **CẢNH BÁO BẢO MẬT / SECURITY WARNING**
+        > **TUYỆT ĐỐI KHÔNG** dán Binance **API Key**, **API Secret**, **Webhook Secret**, **Signal API Key**, hoặc nội dung file `~/.luxbot/config.json` vào Issue công khai!
+        > **NEVER** paste your Binance **API Key**, **API Secret**, **Webhook Secret**, **Signal API Key**, or raw `~/.luxbot/config.json` in a public issue!
+
+  - type: input
+    id: version
+    attributes:
+      label: "Phiên bản LuxBot & Python / LuxBot & Python Version"
+      description: "Xem phiên bản trên thanh tiêu đề LuxBot và chạy `python --version`."
+      placeholder: "Ví dụ: LuxBot v1.0.9 · Python 3.12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "Hệ điều hành / Operating System"
+      options:
+        - "Windows 10 / 11 (PowerShell)"
+        - "Windows (CMD / Git Bash)"
+        - "macOS"
+        - "Linux Desktop"
+        - "Linux VPS (Headless / systemd)"
+        - "Khác / Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: venue
+    attributes:
+      label: "Môi trường sàn / Exchange Environment"
+      options:
+        - "Binance Futures Demo"
+        - "Binance Futures Live"
+        - "API 1 + API 2 (Dual Slot)"
+        - "Chưa gắn API sàn / Not connected yet"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: "Nguồn tín hiệu / Signal Source"
+      options:
+        - "Signal API (SSE Stream)"
+        - "Signal API (WebSocket)"
+        - "Local HTTP Webhook (:8788)"
+        - "Chạy thử /test (Dry-run)"
+        - "Cài đặt / Khởi động CLI"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "Mô tả lỗi & Các bước tái hiện / Description & Steps to Reproduce"
+      description: "Mô tả chuyện gì đã xảy ra, bạn đã gõ lệnh gì và kết quả mong đợi là gì."
+      placeholder: |
+        1. Mở LuxBot và chạy lệnh ...
+        2. Khi nhận tín hiệu ...
+        3. Xuất hiện lỗi ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Nhật ký lỗi (/logs) hoặc ảnh chụp màn hình / Logs or Screenshots"
+      description: "Dán đoạn log liên quan (hoặc kéo thả ảnh vào đây). Nhớ che sạch API Key / Secret trước khi gửi."
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: "Xác nhận bảo mật / Security Confirmation"
+      options:
+        - label: "Tôi xác nhận đã xóa/che toàn bộ API Key, API Secret và Webhook Secret trước khi đăng Issue này. / I confirm all API keys and secrets have been redacted."
+          required: true
