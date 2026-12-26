@@ -30,7 +30,7 @@ _EXIT_EVENTS = frozenset(
     {"tpsl.hit", "exit", "close", "flatten", "position.close"}
 )
 _HEARTBEAT_EVENTS = frozenset(
-    {"ping", "pong", "test", "webhook.test", "connected", "heartbeat", "keepalive"}
+    {"ready", "ping", "pong", "test", "webhook.test", "connected", "heartbeat", "keepalive"}
 )
 
 
@@ -178,10 +178,10 @@ def normalize_signal_payload(payload: Any) -> NormalizedSignal:
     entry_px = _pos_num(
         body.get("entry_price") or body.get("price") or body.get("ref_price")
     )
-    tp_px = _pos_num(body.get("tp_price") or body.get("take_profit") or body.get("tp"))
-    sl_px = _pos_num(body.get("sl_price") or body.get("stop_loss") or body.get("sl"))
-    tp_pct = _pos_num(body.get("tp_pct") or body.get("take_profit_pct"))
-    sl_pct = _pos_num(body.get("sl_pct") or body.get("stop_loss_pct"))
+    tp_px = None if body.get("use_tp") is False else _pos_num(body.get("tp_price") or body.get("take_profit") or body.get("tp"))
+    sl_px = None if body.get("use_sl") is False else _pos_num(body.get("sl_price") or body.get("stop_loss") or body.get("sl"))
+    tp_pct = None if body.get("use_tp") is False else _pos_num(body.get("tp_pct") or body.get("take_profit_pct"))
+    sl_pct = None if body.get("use_sl") is False else _pos_num(body.get("sl_pct") or body.get("stop_loss_pct"))
 
     # Fill in missing TP/SL absolute prices or percentages when entry_price is present
     if entry_px is not None and entry_px > 0:
@@ -231,7 +231,7 @@ def normalize_signal_payload(payload: Any) -> NormalizedSignal:
                     raw=payload,
                 )
 
-    action = str(body.get("action") or body.get("trigger") or "ENTRY").strip().upper()
+    action = str(body.get("action") or body.get("leg") or body.get("trigger") or "ENTRY").strip().upper()
     if not sig_id:
         digest = hashlib.sha256(
             f"entry:{symbol}:{side}:{action}:{entry_px}:{tp_px}:{sl_px}:{ts}".encode("utf-8")
@@ -517,6 +517,10 @@ class SignalStreamClient:
             return
         if isinstance(obj, dict) and event_hint and "event" not in obj and "type" not in obj:
             obj["event"] = event_hint
+        if isinstance(obj, dict) and str(obj.get("event") or obj.get("type") or "").lower() == "revoked":
+            self._log("[STREAM] Stream API key was rotated/revoked by upstream — stopping stream.")
+            self._stop.set()
+            return
         sig = normalize_signal_payload(obj)
         if sig.kind in ("entry", "exit"):
             self.on_signal(sig, transport)

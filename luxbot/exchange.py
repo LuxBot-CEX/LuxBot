@@ -311,6 +311,28 @@ class MockExchange:
     ) -> OrderResult:
         self.n_orders += 1
         sym = str(symbol).upper().replace("/", "")
+        filt = self.get_symbol_filters(sym)
+        if filt is not None:
+            snapped = snap_order(
+                qty=qty,
+                price=None,
+                stop_price=None,
+                ref_price=ref_price,
+                order_type="MARKET",
+                filt=filt,
+            )
+            if not snapped.get("ok"):
+                return OrderResult(
+                    ok=False,
+                    order_id="",
+                    symbol=sym,
+                    side=side,
+                    qty=float(snapped["qty"]),
+                    price=ref_price,
+                    status="rejected",
+                    note=str(snapped.get("error") or "filter rejected"),
+                )
+            qty = float(snapped["qty"])
         if self.fail_entry or qty <= 0:
             return OrderResult(
                 ok=False,
@@ -348,6 +370,32 @@ class MockExchange:
     ) -> OrderResult:
         self.n_orders += 1
         sym = str(symbol).upper().replace("/", "")
+        filt = self.get_symbol_filters(sym)
+        if filt is not None:
+            rounding = "down" if _side_binance(side) == "BUY" else "up"
+            snapped = snap_order(
+                qty=qty,
+                price=price,
+                stop_price=None,
+                ref_price=ref_price if ref_price is not None else price,
+                order_type="LIMIT",
+                filt=filt,
+                price_rounding=rounding,
+            )
+            if not snapped.get("ok"):
+                return OrderResult(
+                    ok=False,
+                    order_id="",
+                    symbol=sym,
+                    side=side,
+                    qty=float(snapped["qty"]),
+                    price=ref_price,
+                    status="rejected",
+                    note=str(snapped.get("error") or "filter rejected"),
+                )
+            qty = float(snapped["qty"])
+            if snapped.get("price") is not None:
+                price = float(snapped["price"])
         if self.fail_entry:
             return OrderResult(
                 ok=False,
