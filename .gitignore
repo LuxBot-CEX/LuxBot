@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.env
+.luxbot/
+config.local.json
+fills.jsonl
+*.log
+.pytest_cache/

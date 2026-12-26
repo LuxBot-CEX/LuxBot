@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luxbot"
+version = "1.0.0"
+description = "Open-source local CEX Futures execution client for generic JSON webhooks and signal streams (Binance Futures USDT-M Live & Demo)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "LuxBot Contributors" }
+]
+keywords = ["binance", "futures", "webhook", "sse", "websocket", "execution", "trading", "cli"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.scripts]
+luxbot = "luxbot.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/LuxBot-CEX/LuxBot"
+Repository = "https://github.com/LuxBot-CEX/LuxBot.git"
+Issues = "https://github.com/LuxBot-CEX/LuxBot/issues"
+
+[tool.setuptools.packages.find]
+include = ["luxbot*"]

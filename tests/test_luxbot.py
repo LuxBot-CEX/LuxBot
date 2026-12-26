@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+from luxbot.engine import ExecutionEngine
+from luxbot.exchange import MockExchange
+from luxbot.paths import load_config, save_config
+from luxbot.signals import (
+    LocalWebhookServer,
+    normalize_signal_payload,
+    parse_sse_lines,
+    verify_webhook_auth,
+)
+from luxbot.symbol_filters import SymbolFilters
+
+
+class LuxBotStandaloneTests(unittest.TestCase):
+    def _make_engine(self, tmp: str, *, max_slippage_pct: float = 0.3) -> tuple[ExecutionEngine, MockExchange]:
+        root = Path(tmp)
+        cfg_path = root / "config.json"
+        cfg = load_config(cfg_path)
+        cfg["armed"] = True
+        cfg["exchange"]["adapter"] = "mock"
+        cfg["sizing"]["capital_source"] = "available"
+        cfg["sizing"]["avail_pct"] = 50.0
+        cfg["sizing"]["method"] = "risk_pct"
+        cfg["sizing"]["risk_pct"] = 1.0
+        cfg["sizing"]["leverage_mode"] = "custom"
+        cfg["sizing"]["leverage"] = 10.0
+        cfg["sizing"]["max_slippage_pct"] = max_slippage_pct
+        cfg["source"]["close_on_exit_signal"] = True
+        save_config(cfg, cfg_path)
+
+        mock_ex = MockExchange(root, mock_available=2_000.0)
+        mock_ex._filters_by_symbol["BTCUSDT"] = SymbolFilters(
+            symbol="BTCUSDT",
+            step_size=0.001,
+            min_qty=0.001,
+            max_qty=100.0,
+            tick_size=0.1,
+            min_notional=5.0,
+        )
+        eng = ExecutionEngine(
+            cfg, data_dir=root, config_path=cfg_path, exchange=mock_ex
+        )
+        return eng, mock_ex
+
+    def test_signal_normalization_entry_and_exit(self) -> None:
+        entry = normalize_signal_payload(
+            {
+                "event": "action.triggered",
+                "signal_id": "sig_1",
+                "symbol": "BTCUSDT",
+                "side": "LONG",
+                "action": "H1",
+                "entry_price": 100000.0,
+                "tp_pct": 2.0,
+                "sl_pct": 1.0,
+            }
+        )
+        self.assertEqual(entry.kind, "entry")
+        self.assertEqual(entry.symbol, "BTCUSDT")
+        self.assertEqual(entry.side, "long")
+        self.assertAlmostEqual(entry.tp_price or 0.0, 102000.0)
+        self.assertAlmostEqual(entry.sl_price or 0.0, 99000.0)
+
+        bad_dir = normalize_signal_payload(
+            {
+                "event": "entry",
+                "symbol": "BTCUSDT",
+                "side": "LONG",
+                "entry_price": 100.0,
+                "sl_price": 105.0,
+            }
+        )
+        self.assertEqual(bad_dir.kind, "invalid")
+
+        exit_sig = normalize_signal_payload(
+            {
+                "event": "tpsl.hit",
+                "symbol": "BTCUSDT",
+                "side": "LONG",
+                "outcome": "TP",
+                "exit_price": 102000.0,
+            }
+        )
+        self.assertEqual(exit_sig.kind, "exit")
+        self.assertEqual(exit_sig.outcome, "TP")
+
+    def test_sse_frame_parser_and_hmac_verification(self) -> None:
+        frames = parse_sse_lines(
+            [
+                ": heartbeat\n",
+                "event: action.triggered\n",
+                'data: {"symbol":"ETHUSDT","side":"SHORT"}\n',
+                "\n",
+            ]
+        )
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["event"], "action.triggered")
+
+        body = b'{"event":"entry","symbol":"BTCUSDT","side":"LONG"}'
+        secret = "s3cr3t_key"
+        sig = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        ok, mode = verify_webhook_auth(
+            secret=secret,
+            raw_body=body,
+            headers={"X-Custom-Signature": f"sha256={sig}"},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(mode, "hmac_sha256")
+
+        bad, _ = verify_webhook_auth(
+            secret=secret,
+            raw_body=body,
+            headers={"X-Custom-Signature": "sha256=deadbeef"},
+        )
+        self.assertFalse(bad)
+
+    def test_sl_first_execution_and_slippage_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, mock_ex = self._make_engine(tmp, max_slippage_pct=0.2)
+            mock_ex._mock_quotes["BTCUSDT"] = (99990.0, 100050.0)  # +0.05% ask -> passes 0.2% cap
+
+            sig = normalize_signal_payload(
+                {
+                    "event": "action.triggered",
+                    "signal_id": "s_ok_1",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "entry_price": 100000.0,
+                    "tp_price": 102000.0,
+                    "sl_price": 99000.0,
+                }
+            )
+            res = eng.handle_signal(sig, "webhook")
+            self.assertTrue(res["ok"])
+            # Capital = 50% of 2000 = 1000 USDT; 1% SL risk = 10 USDT; 1% SL distance ($1000) -> 0.01 BTC
+            self.assertAlmostEqual(res["qty"], 0.01)
+            self.assertTrue(res["sl_order_id"])
+            self.assertTrue(res["tp_order_id"])
+
+            # Duplicate signal_id must be skipped
+            dup = eng.handle_signal(sig, "sse")
+            self.assertTrue(dup.get("skipped"))
+
+            # External exit signal closes position
+            ex_sig = normalize_signal_payload(
+                {"event": "tpsl.hit", "signal_id": "s_exit_1", "symbol": "BTCUSDT", "side": "LONG", "outcome": "TP"}
+            )
+            ex_res = eng.handle_signal(ex_sig, "webhook")
+            self.assertTrue(ex_res.get("closed"))
+
+            # Excessive slippage (> 0.2%) must be skipped before order placement
+            mock_ex._mock_quotes["BTCUSDT"] = (100400.0, 100500.0)  # +0.5% > 0.2%
+            sig_slip = normalize_signal_payload(
+                {
+                    "event": "entry",
+                    "signal_id": "s_slip_2",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "entry_price": 100000.0,
+                    "tp_price": 102000.0,
+                    "sl_price": 99000.0,
+                }
+            )
+            slip_res = eng.handle_signal(sig_slip, "webhook")
+            self.assertFalse(slip_res["ok"])
+            self.assertEqual(slip_res.get("reason"), "slippage_exceeded")
+
+    def test_immediate_2021_cut_and_sl_failure_emergency_disarm(self) -> None:
+        # 1) -2021 immediate cut keeps bot ARMED
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, mock_ex = self._make_engine(tmp, max_slippage_pct=0.0)
+            mock_ex.fail_sl_code = -2021
+            sig = normalize_signal_payload(
+                {
+                    "event": "entry",
+                    "signal_id": "s_2021",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "entry_price": 100000.0,
+                    "tp_pct": 2.0,
+                    "sl_pct": 1.0,
+                }
+            )
+            res = eng.handle_signal(sig, "stream")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("immediate_sl_cut"))
+            self.assertTrue(eng.armed)
+
+        # 2) Non-2021 SL failure flattens emergency market and DISARMS bot
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, mock_ex = self._make_engine(tmp, max_slippage_pct=0.0)
+            eng._SL_RETRY_DELAYS = (0.01, 0.01)  # type: ignore[assignment]
+            mock_ex.fail_sl_always = True
+            sig = normalize_signal_payload(
+                {
+                    "event": "entry",
+                    "signal_id": "s_sl_fail",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "entry_price": 100000.0,
+                    "tp_pct": 2.0,
+                    "sl_pct": 1.0,
+                }
+            )
+            res = eng.handle_signal(sig, "stream")
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("emergency_closed"))
+            self.assertFalse(eng.armed)
+
+    def test_three_reject_circuit_breaker_and_live_webhook_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, mock_ex = self._make_engine(tmp, max_slippage_pct=0.0)
+            mock_ex.fail_entry = True
+            for i in range(3):
+                self.assertTrue(eng.armed)
+                sig = normalize_signal_payload(
+                    {
+                        "event": "entry",
+                        "signal_id": f"rej_{i}",
+                        "symbol": "BTCUSDT",
+                        "side": "LONG",
+                        "entry_price": 100000.0,
+                        "sl_pct": 1.0,
+                    }
+                )
+                eng.handle_signal(sig, "webhook")
+            self.assertFalse(eng.armed)
+
+        # End-to-end HTTP POST webhook server test with HMAC-SHA256
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _ = self._make_engine(tmp, max_slippage_pct=0.0)
+            wh = LocalWebhookServer(
+                host="127.0.0.1",
+                port=0,
+                secret="topsecret",
+                on_signal=eng.handle_signal,
+            )
+            self.assertTrue(wh.start())
+            try:
+                payload = json.dumps(
+                    {
+                        "event": "action.triggered",
+                        "signal_id": "wh_live_1",
+                        "symbol": "BTCUSDT",
+                        "side": "SHORT",
+                        "entry_price": 100000.0,
+                        "tp_pct": 2.0,
+                        "sl_pct": 1.0,
+                    }
+                ).encode("utf-8")
+                mac = hmac.new(b"topsecret", payload, hashlib.sha256).hexdigest()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{wh.port}/webhook",
+                    data=payload,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Webhook-Signature": f"sha256={mac}",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    out = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(out["ok"])
+                self.assertTrue(out["result"]["ok"])
+            finally:
+                wh.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

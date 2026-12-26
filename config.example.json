@@ -1,0 +1,39 @@
+{
+  "armed": false,
+  "exchange": {
+    "venue": "binance_futures_demo",
+    "api_key": "",
+    "api_secret": "",
+    "note": "Demo Account"
+  },
+  "source": {
+    "stream_enabled": false,
+    "stream_url": "",
+    "stream_api_key": "",
+    "webhook_enabled": true,
+    "webhook_host": "127.0.0.1",
+    "webhook_port": 8788,
+    "webhook_secret": "",
+    "close_on_exit_signal": false
+  },
+  "sizing": {
+    "method": "risk_pct",
+    "capital_source": "available",
+    "equity": 1000.0,
+    "avail_pct": 50.0,
+    "risk_pct": 1.0,
+    "risk_usd": 10.0,
+    "leverage": 10.0,
+    "leverage_mode": "max",
+    "max_slippage_pct": 0.3,
+    "fallback_stop_pct": 1.0,
+    "taker_fee_pct": 0.05
+  },
+  "limits": {
+    "max_positions": 5,
+    "session_loss_usd": 0.0,
+    "session_profit_usd": 0.0,
+    "session_loss_source": "wallet",
+    "session_profit_source": "margin"
+  }
+}
