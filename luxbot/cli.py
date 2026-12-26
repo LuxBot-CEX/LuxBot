@@ -300,8 +300,8 @@ class LuxBotApp:
         ex_rows: list[str] = []
         if not has_api:
             ex_rows.append(
-                f"{YELLOW}!{RESET}  {'Chưa kết nối sàn giao dịch' if vi else 'Exchange API not configured'}"
-                f"  {DIM}→ {'Gõ /api để gắn khóa Binance Futures (Thật / Demo)' if vi else 'Type /api to add Binance Futures (Live / Demo)'}{RESET}"
+                f"{YELLOW}!{RESET}  {'Chưa gắn khóa sàn' if vi else 'Exchange API not set'}"
+                f"  {DIM}→ {'Gõ /api để kết nối Binance Futures (Demo / Thật)' if vi else 'Type /api to connect Binance Futures (Demo / Live)'}{RESET}"
             )
         else:
             masked = _mask_key(str(ex.get("api_key") or ""))
@@ -346,7 +346,7 @@ class LuxBotApp:
         src_rows: list[str] = []
         if not has_source:
             src_rows.append(
-                f"{YELLOW}!{RESET}  {'Chưa cấu hình nguồn nhận tín hiệu' if vi else 'No signal source configured'}"
+                f"{YELLOW}!{RESET}  {'Chưa cài nguồn nhận' if vi else 'Signal source not set'}"
                 f"  {DIM}→ {'Gõ /source để nối Stream (SSE/WS) hoặc Webhook' if vi else 'Type /source for SSE/WS stream or Webhook'}{RESET}"
             )
         else:
@@ -403,7 +403,7 @@ class LuxBotApp:
             exit_s = "Bật" if src.get("close_on_exit_signal") else "Tắt"
             sz_rows = [
                 f"   Vốn: {WHITE}{cap_desc}{RESET}  {GRAY}·{RESET}  Rủi ro: {WHITE}{risk_desc}{RESET}  {GRAY}·{RESET}  Đòn bẩy: {WHITE}{lev_desc}{RESET}",
-                f"   Bảo vệ: {GREEN}Đặt SL trước{RESET}  {GRAY}·{RESET}  Trượt giá: {WHITE}{slip_desc}{RESET}  {GRAY}·{RESET}  {pos_cap}  {GRAY}·{RESET}  Đóng theo tín hiệu thoát: {exit_s}",
+                f"   Bảo vệ: {GREEN}SL trước{RESET}  {GRAY}·{RESET}  Trượt: {WHITE}{slip_desc}{RESET}  {GRAY}·{RESET}  {pos_cap}  {GRAY}·{RESET}  Đóng thoát: {exit_s}",
             ]
         else:
             cap_desc = (
