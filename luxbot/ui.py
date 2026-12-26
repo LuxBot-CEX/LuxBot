@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-"""ANSI-aware rounded box layout and interactive selector widgets for LuxBot CLI."""
+"""ANSI-aware rounded box layout, 2-column compositor, and interactive widgets for LuxBot."""
 
+from contextlib import contextmanager
 import re
 import shutil
 import sys
 import unicodedata
-from contextlib import contextmanager
 from typing import Iterator, Sequence
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -15,7 +15,6 @@ BOLD = "\033[1m"
 DIM = "\033[2m"
 RESET = "\033[0m"
 
-# Soft, readable terminal palette (works well on dark Windows Terminal / macOS / Linux)
 CYAN = "\033[36m"
 BRIGHT_CYAN = "\033[96m"
 GREEN = "\033[92m"
@@ -50,7 +49,7 @@ def clear_screen() -> None:
 
 @contextmanager
 def alt_screen() -> Iterator[None]:
-    """Run interactive TUI inside an isolated alternate screen buffer (no terminal scrollback bleed)."""
+    """Run interactive TUI inside an isolated alternate screen buffer (no scrollback bleed)."""
     use_alt = bool(sys.stdin.isatty() and sys.stdout.isatty())
     if use_alt:
         enable_vt_mode()
@@ -64,11 +63,16 @@ def alt_screen() -> Iterator[None]:
             sys.stdout.flush()
 
 
-def term_width(*, min_w: int = 66, max_w: int = 92) -> int:
+def term_size() -> tuple[int, int]:
     try:
-        cols = shutil.get_terminal_size(fallback=(90, 30)).columns
+        sz = shutil.get_terminal_size(fallback=(116, 28))
+        return max(60, int(sz.columns)), max(18, int(sz.lines))
     except Exception:
-        cols = 90
+        return 116, 28
+
+
+def term_width(*, min_w: int = 66, max_w: int = 136) -> int:
+    cols, _rows = term_size()
     return max(min_w, min(max_w, cols - 2))
 
 
@@ -109,7 +113,11 @@ def truncate_visible(text: str, max_len: int) -> str:
                 continue
         ch = text[i]
         i += 1
-        w = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+        w = (
+            0
+            if unicodedata.combining(ch)
+            else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+        )
         if cur + w > limit:
             break
         out.append(ch)
@@ -135,17 +143,27 @@ def split_left_right(left: str, right: str, inner_width: int) -> str:
     return left_fit + (" " * gap) + right
 
 
-def render_box(
+def render_box_lines(
     lines: Sequence[str],
     *,
     title: str = "",
     width: int | None = None,
+    inner_height: int | None = None,
+    tail: bool = False,
     border_color: str = GRAY,
     title_color: str = WHITE,
-) -> str:
-    """Render a clean rounded Unicode card with aligned left/right borders."""
+) -> list[str]:
+    """Return rounded card rows with exact visual width (and optional fixed inner_height)."""
     w = width if width is not None else term_width()
-    inner = max(10, w - 4)  # "│ " + inner + " │"
+    inner = max(10, w - 4)
+
+    items = list(lines)
+    if inner_height is not None:
+        h = max(1, int(inner_height))
+        if len(items) > h:
+            items = items[-h:] if tail else items[:h]
+        elif len(items) < h:
+            items.extend([""] * (h - len(items)))
 
     if title:
         t_clean = f" {title} "
@@ -157,15 +175,66 @@ def render_box(
 
     body_rows = [
         f"{border_color}│{RESET} {pad_line(line, inner)} {border_color}│{RESET}"
-        for line in lines
+        for line in items
     ]
     bottom = f"{border_color}╰{'─' * (w - 2)}╯{RESET}"
-    return "\n".join([top, *body_rows, bottom])
+    return [top, *body_rows, bottom]
 
 
-def render_divider(width: int | None = None, *, color: str = GRAY) -> str:
-    w = width if width is not None else term_width()
-    return f"{color}{'─' * w}{RESET}"
+def render_box(
+    lines: Sequence[str],
+    *,
+    title: str = "",
+    width: int | None = None,
+    inner_height: int | None = None,
+    tail: bool = False,
+    border_color: str = GRAY,
+    title_color: str = WHITE,
+) -> str:
+    return "\n".join(
+        render_box_lines(
+            lines,
+            title=title,
+            width=width,
+            inner_height=inner_height,
+            tail=tail,
+            border_color=border_color,
+            title_color=title_color,
+        )
+    )
+
+
+def join_columns(
+    left_lines: Sequence[str], right_lines: Sequence[str], *, gap: str = " "
+) -> list[str]:
+    n = max(len(left_lines), len(right_lines))
+    out: list[str] = []
+    for i in range(n):
+        l_row = left_lines[i] if i < len(left_lines) else ""
+        r_row = right_lines[i] if i < len(right_lines) else ""
+        out.append(f"{l_row}{gap}{r_row}")
+    return out
+
+
+def colorize_log_line(raw: str) -> str:
+    """Apply subtle semantic ANSI highlighting to an engine activity line."""
+    text = str(raw or "")
+    m = re.match(r"^(\[\d{2}:\d{2}:\d{2}\])\s*(\[[^\]]+\])(.*)$", text)
+    if not m:
+        return f"{DIM}{text}{RESET}"
+    ts_part, tag, rest = m.group(1), m.group(2), m.group(3)
+    tag_up = tag.upper()
+    if any(k in tag_up for k in ("ENTRY OK", "SL OK", "TP OK", "ARMED", "EXIT")):
+        tcol = GREEN
+    elif any(k in tag_up for k in ("ALERT", "REJECTED", "ERROR", "CRITICAL")):
+        tcol = RED
+    elif any(k in tag_up for k in ("SKIP", "IOC-CANCEL", "DISARMED", "WATCHDOG", "WARN", "CUT")):
+        tcol = YELLOW
+    elif any(k in tag_up for k in ("STREAM", "WEBHOOK")):
+        tcol = CYAN
+    else:
+        tcol = WHITE
+    return f"{GRAY}{ts_part}{RESET} {tcol}{BOLD}{tag}{RESET}{rest}"
 
 
 def pick_option(
@@ -228,9 +297,9 @@ def pick_option(
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
                 code = msvcrt.getwch()
-                if code == "H":  # Up
+                if code == "H":
                     idx = (idx - 1) % len(options)
-                elif code == "P":  # Down
+                elif code == "P":
                     idx = (idx + 1) % len(options)
                 continue
             if ch in ("\r", "\n"):

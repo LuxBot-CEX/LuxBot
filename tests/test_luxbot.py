@@ -287,14 +287,16 @@ class LuxBotStandaloneTests(unittest.TestCase):
 
             for lang in ("vi", "en"):
                 app.cfg["lang"] = lang
-                txt = app.render_dashboard_text(probe_live=False, width=84)
-                box_lines = [strip_ansi(ln) for ln in txt.splitlines() if strip_ansi(ln).startswith(("╭", "│", "╰"))]
-                self.assertTrue(len(box_lines) >= 10)
-                for ln in box_lines:
-                    self.assertEqual(visible_len(ln), 84, f"Box line width mismatch ({lang}): {ln!r}")
+                for w_test in (118, 84):
+                    txt = app.render_dashboard_text(probe_live=False, width=w_test, height=28)
+                    box_lines = [strip_ansi(ln) for ln in txt.splitlines() if strip_ansi(ln).startswith(("╭", "│", "╰"))]
+                    self.assertTrue(len(box_lines) >= 10)
+                    for ln in box_lines:
+                        self.assertEqual(visible_len(ln), w_test, f"Box width mismatch ({lang}, w={w_test}): {ln!r}")
                 if lang == "vi":
-                    self.assertNotIn("(not set)", txt)
-                    self.assertNotIn("Exit-Close", txt)
+                    txt_vi = app.render_dashboard_text(probe_live=False, width=118, height=28)
+                    self.assertNotIn("(not set)", txt_vi)
+                    self.assertNotIn("Exit-Close", txt_vi)
 
 
 if __name__ == "__main__":
