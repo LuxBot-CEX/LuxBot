@@ -320,16 +320,30 @@ class LocalWebhookServer:
         secret: str = "",
         on_signal: Callable[[NormalizedSignal, str], dict[str, Any]],
         on_log: Callable[[str], None] | None = None,
+        on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self.host = (host or "127.0.0.1").strip()
         self.port = 8788 if port is None else int(port)
         self.secret = (secret or "").strip()
         self.on_signal = on_signal
         self.on_log = on_log
+        self.on_state_change = on_state_change
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.running = False
         self.last_error = ""
+        self.received_count = 0
+        self.rejected_count = 0
+        self.last_received_at = ""
+        self.last_auth_error = ""
+
+    def _notify_state(self) -> None:
+        cb = self.on_state_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def start(self) -> bool:
         if self.running:
@@ -353,7 +367,12 @@ class LocalWebhookServer:
                 if path in ("/health", "/status", "/"):
                     self._write_json(
                         200,
-                        {"ok": True, "service": "luxbot-webhook", "status": "listening"},
+                        {
+                            "ok": True,
+                            "service": "luxbot-webhook",
+                            "status": "listening",
+                            "received_count": outer.received_count,
+                        },
                     )
                     return
                 self._write_json(404, {"ok": False, "error": "not_found"})
@@ -379,8 +398,11 @@ class LocalWebhookServer:
                     secret=outer.secret, raw_body=raw, headers=hdrs
                 )
                 if not ok_auth:
+                    outer.rejected_count += 1
+                    outer.last_auth_error = auth_note
                     if outer.on_log:
                         outer.on_log(f"[WEBHOOK] Rejected unauthorized request ({auth_note})")
+                    outer._notify_state()
                     self._write_json(401, {"ok": False, "error": auth_note})
                     return
 
@@ -388,6 +410,12 @@ class LocalWebhookServer:
                 if sig.kind == "invalid":
                     self._write_json(400, {"ok": False, "error": sig.error})
                     return
+
+                outer.received_count += 1
+                outer.last_received_at = time.strftime("%H:%M")
+                outer.last_auth_error = ""
+                outer._notify_state()
+
                 if sig.kind == "heartbeat":
                     if outer.on_log:
                         outer.on_log(f"[WEBHOOK] Heartbeat/Test received ({sig.action})")
@@ -407,12 +435,14 @@ class LocalWebhookServer:
                 target=httpd.serve_forever, name="luxbot-webhook", daemon=True
             )
             self._thread.start()
+            self._notify_state()
             return True
         except Exception as exc:
             self.running = False
             self.last_error = str(exc)
             if self.on_log:
                 self.on_log(f"[WEBHOOK] Failed to bind {self.host}:{self.port}: {exc}")
+            self._notify_state()
             return False
 
     def stop(self) -> None:
@@ -425,6 +455,7 @@ class LocalWebhookServer:
                 httpd.server_close()
             except Exception:
                 pass
+        self._notify_state()
 
 
 def parse_sse_lines(lines: list[str] | Any) -> list[dict[str, str]]:
@@ -457,6 +488,32 @@ def parse_sse_lines(lines: list[str] | Any) -> list[dict[str, str]]:
     return frames
 
 
+class _StreamAuthError(Exception):
+    def __init__(self, code: int, detail: str = "") -> None:
+        self.code = int(code)
+        super().__init__(detail or f"HTTP {self.code}")
+
+
+def _short_stream_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, socket.timeout):
+            return "Timeout"
+        if isinstance(reason, ConnectionRefusedError):
+            return "Refused"
+        txt = str(reason or exc)
+    elif isinstance(exc, (TimeoutError, socket.timeout)):
+        return "Timeout"
+    elif isinstance(exc, ConnectionRefusedError):
+        return "Refused"
+    else:
+        txt = str(exc)
+    txt = " ".join(txt.split()).strip()
+    return txt[:28] + ("…" if len(txt) > 28 else "")
+
+
 class SignalStreamClient:
     """Outbound SSE (`http://`, `https://`) and WebSocket (`ws://`, `wss://`) consumer."""
 
@@ -467,25 +524,57 @@ class SignalStreamClient:
         api_key: str = "",
         on_signal: Callable[[NormalizedSignal, str], dict[str, Any]],
         on_log: Callable[[str], None] | None = None,
+        on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self.url = (url or "").strip()
         self.api_key = (api_key or "").strip()
         self.on_signal = on_signal
         self.on_log = on_log
+        self.on_state_change = on_state_change
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_sock: Any = None
         self.connected = False
+        self.status_kind = "stopped"  # disabled | stopped | connecting | connected | auth_error | error
+        self.transport = ""  # "SSE" | "WS"
+        self.last_error = ""
         self.state = "stopped"
+        self.received_count = 0
+        self.last_received_at = ""
+
+    def _notify_state(self) -> None:
+        cb = self.on_state_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _set_state(
+        self,
+        *,
+        status_kind: str,
+        state: str,
+        connected: bool,
+        last_error: str = "",
+        transport: str | None = None,
+    ) -> None:
+        self.status_kind = status_kind
+        self.state = state
+        self.connected = connected
+        self.last_error = last_error
+        if transport is not None:
+            self.transport = transport
+        self._notify_state()
 
     def start(self) -> None:
         if not self.url:
-            self.state = "disabled"
+            self._set_state(status_kind="disabled", state="disabled", connected=False)
             return
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self.state = "connecting"
+        self._set_state(status_kind="connecting", state="connecting", connected=False)
         self._thread = threading.Thread(
             target=self._run_loop, name="luxbot-stream", daemon=True
         )
@@ -494,7 +583,9 @@ class SignalStreamClient:
     def stop(self) -> None:
         self._stop.set()
         self.connected = False
-        self.state = "stopped"
+        if self.status_kind != "auth_error":
+            self.status_kind = "stopped"
+            self.state = "stopped"
         sock = self._active_sock
         self._active_sock = None
         if sock is not None:
@@ -502,6 +593,7 @@ class SignalStreamClient:
                 sock.close()
             except Exception:
                 pass
+        self._notify_state()
 
     def _log(self, msg: str) -> None:
         if self.on_log:
@@ -520,8 +612,17 @@ class SignalStreamClient:
         if isinstance(obj, dict) and str(obj.get("event") or obj.get("type") or "").lower() == "revoked":
             self._log("[STREAM] Stream API key was rotated/revoked by upstream — stopping stream.")
             self._stop.set()
+            self._set_state(
+                status_kind="auth_error",
+                state="revoked",
+                connected=False,
+                last_error="Revoked",
+            )
             return
         sig = normalize_signal_payload(obj)
+        if sig.kind in ("entry", "exit", "heartbeat"):
+            self.received_count += 1
+            self.last_received_at = time.strftime("%H:%M")
         if sig.kind in ("entry", "exit"):
             self.on_signal(sig, transport)
 
@@ -529,23 +630,66 @@ class SignalStreamClient:
         backoff = 1.5
         is_ws = self.url.lower().startswith(("ws://", "wss://"))
         while not self._stop.is_set():
-            self.state = "connecting"
+            if self.status_kind not in ("error", "auth_error"):
+                self._set_state(status_kind="connecting", state="connecting", connected=False)
             try:
                 if is_ws:
                     self._consume_websocket()
                 else:
                     self._consume_sse()
-                backoff = 1.5
-            except Exception as exc:
-                self.connected = False
                 if self._stop.is_set():
                     break
-                self.state = f"reconnecting ({str(exc)[:60]})"
+                backoff = 1.5
+                self._set_state(
+                    status_kind="error",
+                    state="reconnecting (EOF)",
+                    connected=False,
+                    last_error="EOF",
+                )
+                self._log(f"[STREAM] Stream closed by server — reconnecting in {backoff:.1f}s")
+                self._stop.wait(backoff)
+            except _StreamAuthError as exc:
+                if self._stop.is_set():
+                    break
+                short = f"HTTP {exc.code}"
+                self._set_state(
+                    status_kind="auth_error",
+                    state=f"auth failed ({short})",
+                    connected=False,
+                    last_error=short,
+                )
+                self._log(f"[STREAM] Authentication failed ({short}) — retrying in {backoff:.1f}s")
+                self._stop.wait(backoff)
+                backoff = min(30.0, backoff * 2.0)
+            except urllib.error.HTTPError as exc:
+                if self._stop.is_set():
+                    break
+                short = f"HTTP {exc.code}"
+                kind = "auth_error" if exc.code in (401, 403) else "error"
+                self._set_state(
+                    status_kind=kind,
+                    state=f"reconnecting ({short})",
+                    connected=False,
+                    last_error=short,
+                )
+                self._log(f"[STREAM] Disconnected ({short}) — retrying in {backoff:.1f}s")
+                self._stop.wait(backoff)
+                backoff = min(30.0, backoff * 1.8)
+            except Exception as exc:
+                if self._stop.is_set():
+                    break
+                short = _short_stream_error(exc)
+                self._set_state(
+                    status_kind="error",
+                    state=f"reconnecting ({short})",
+                    connected=False,
+                    last_error=short,
+                )
                 self._log(f"[STREAM] Disconnected: {exc} — retrying in {backoff:.1f}s")
                 self._stop.wait(backoff)
                 backoff = min(30.0, backoff * 1.8)
-        self.connected = False
-        self.state = "stopped"
+        if self.status_kind != "auth_error":
+            self._set_state(status_kind="stopped", state="stopped", connected=False)
 
     def _consume_sse(self) -> None:
         req = urllib.request.Request(self.url, method="GET")
@@ -558,8 +702,13 @@ class SignalStreamClient:
 
         with urllib.request.urlopen(req, timeout=45) as resp:
             self._active_sock = resp
-            self.connected = True
-            self.state = "connected (SSE)"
+            self._set_state(
+                status_kind="connected",
+                state="connected (SSE)",
+                connected=True,
+                last_error="",
+                transport="SSE",
+            )
             self._log(f"[STREAM] Connected to SSE stream: {self.url}")
             ev_name = ""
             data_parts: list[str] = []
@@ -636,11 +785,20 @@ class SignalStreamClient:
 
         head, rest = buf.split(b"\r\n\r\n", 1)
         status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        if " 401 " in status_line:
+            raise _StreamAuthError(401, status_line)
+        if " 403 " in status_line:
+            raise _StreamAuthError(403, status_line)
         if " 101 " not in status_line:
             raise ConnectionError(f"WebSocket upgrade rejected: {status_line}")
 
-        self.connected = True
-        self.state = "connected (WS)"
+        self._set_state(
+            status_kind="connected",
+            state="connected (WS)",
+            connected=True,
+            last_error="",
+            transport="WS",
+        )
         self._log(f"[STREAM] Connected to WebSocket stream: {self.url}")
 
         reader = _SocketReader(sock, rest)

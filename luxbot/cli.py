@@ -318,7 +318,13 @@ class LuxBotApp:
         has_api = self._any_slot_configured()
         has_source = bool(
             (src.get("stream_enabled") and str(src.get("stream_url") or "").strip())
-            or src.get("webhook_enabled")
+            or (
+                src.get("webhook_enabled")
+                and (
+                    str(src.get("webhook_secret") or "").strip()
+                    or (self.webhook is not None and self.webhook.received_count > 0)
+                )
+            )
         )
 
         recent = self.engine.recent_logs(max_rows)
@@ -438,6 +444,7 @@ class LuxBotApp:
                 secret=str(src.get("webhook_secret") or ""),
                 on_signal=self.engine.handle_signal,
                 on_log=self.engine.log,
+                on_state_change=self._repaint_overview_in_place,
             )
             if self.webhook.start():
                 auth_tag = "HMAC/Bearer ON" if self.webhook.secret else "loopback only"
@@ -452,18 +459,61 @@ class LuxBotApp:
                 api_key=str(src.get("stream_api_key") or ""),
                 on_signal=self.engine.handle_signal,
                 on_log=self.engine.log,
+                on_state_change=self._repaint_overview_in_place,
             )
             self.stream.start()
         self.engine.start_watchdog()
 
     def stop_listeners(self) -> None:
         if self.stream is not None:
+            self.stream.on_state_change = None
             self.stream.stop()
             self.stream = None
         if self.webhook is not None:
+            self.webhook.on_state_change = None
             self.webhook.stop()
             self.webhook = None
         self.engine.stop_watchdog()
+
+    def _stream_status_summary(self) -> str:
+        vi = self.is_vi
+        src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
+        url = str(src.get("stream_url") or "").strip()
+        if not (src.get("stream_enabled") and url):
+            return "Chưa cài" if vi else "Not configured"
+        st = self.stream
+        if st and st.connected:
+            proto = st.transport or ("WS" if url.lower().startswith(("ws://", "wss://")) else "SSE")
+            return f"{'Đã kết nối' if vi else 'Connected'} ({proto})"
+        if st and st.status_kind == "auth_error":
+            err = st.last_error or "401"
+            return f"{'Sai khóa' if vi else 'Auth error'} ({err})"
+        if st and st.status_kind == "error":
+            err = st.last_error
+            base = "Mất kết nối" if vi else "Disconnected"
+            return f"{base} ({err})" if err else base
+        return "Đang kết nối…" if vi else "Connecting…"
+
+    def _webhook_status_summary(self) -> str:
+        vi = self.is_vi
+        src = self.cfg.get("source") if isinstance(self.cfg.get("source"), dict) else {}
+        if not src.get("webhook_enabled"):
+            return "Chưa cài" if vi else "Not configured"
+        wh = self.webhook
+        port = wh.port if wh else int(src.get("webhook_port") or 8788)
+        if not wh or not wh.running:
+            return f"{'Lỗi mở cổng' if vi else 'Bind error'} :{port}"
+        if wh.received_count > 0:
+            at = f" ({wh.last_received_at})" if wh.last_received_at else ""
+            unit = "gói" if vi else "pkt"
+            return f":{port} · {wh.received_count} {unit}{at}"
+        if wh.last_auth_error:
+            return f"{'Sai Secret' if vi else 'Bad secret'} (:{port})"
+        return (
+            f"Chờ POST :{port} (0 gói)"
+            if vi
+            else f"Waiting :{port} (0 pkt)"
+        )
 
     def _build_overview_rows(self, *, compact_sidebar: bool) -> list[str]:
         vi = self.is_vi
@@ -524,42 +574,73 @@ class LuxBotApp:
                     ex_rows.append(f"{RED}×{RESET}  {BOLD}{tag}{RESET}")
                     ex_rows.append(f"   {RED}{snap.get('detail') or 'Error'}{RESET}")
 
-        # ── 2. Signal Sources ──
+        # ── 2. Signal Sources (4 clear states: Off / Waiting / Connected / Error) ──
         src_rows: list[str] = []
-        if not has_stream and not has_webhook:
-            if compact_sidebar:
-                src_rows.append(f"{YELLOW}!{RESET}  {'Chưa cài nguồn nhận' if vi else 'Signal source not set'}")
-                src_rows.append(f"   {DIM}{'Gõ /source nối Stream hoặc Webhook' if vi else 'Type /source for Stream or Webhook'}{RESET}")
+        stream_url_s = str(src.get("stream_url") or "").strip()
+        if has_stream:
+            st = self.stream
+            if st and st.connected:
+                proto = st.transport or ("WS" if stream_url_s.lower().startswith(("ws://", "wss://")) else "SSE")
+                line = f"{GREEN}●{RESET}  Stream  : {GREEN}{'Đã kết nối' if vi else 'Connected'} ({proto}){RESET}"
+            elif st and st.status_kind == "auth_error":
+                err = st.last_error or "401"
+                line = f"{RED}×{RESET}  Stream  : {RED}{'Sai khóa' if vi else 'Auth error'} ({err}){RESET}"
+            elif st and st.status_kind == "error":
+                err = st.last_error
+                err_tail = f" {DIM}({err}){RESET}" if err else ""
+                line = f"{RED}×{RESET}  Stream  : {RED}{'Mất kết nối' if vi else 'Disconnected'}{RESET}{err_tail}"
             else:
-                src_rows.append(
-                    f"{YELLOW}!{RESET}  {'Chưa cài nguồn nhận' if vi else 'Signal source not set'}"
-                    f"  {DIM}→ {'Gõ /source để nối Stream (SSE/WS) hoặc Webhook' if vi else 'Type /source for SSE/WS stream or Webhook'}{RESET}"
-                )
+                line = f"{YELLOW}…{RESET}  Stream  : {YELLOW}{'Đang kết nối…' if vi else 'Connecting…'}{RESET}"
+            if not compact_sidebar:
+                line += f" {DIM}{stream_url_s}{RESET}"
+            src_rows.append(line)
         else:
-            if has_stream:
-                if self.stream and self.stream.connected:
-                    st_lbl = f"{GREEN}{'Đã kết nối' if vi else 'Connected'}{RESET}"
-                    st_icon = f"{GREEN}●{RESET}"
-                else:
-                    st_lbl = f"{YELLOW}{self.stream.state if self.stream else ('Đang nối' if vi else 'Connecting')}{RESET}"
-                    st_icon = f"{YELLOW}…{RESET}"
-                src_rows.append(f"{st_icon}  Stream  : {st_lbl}")
-                if not compact_sidebar:
-                    src_rows[-1] += f" {DIM}{src.get('stream_url')}{RESET}"
-            else:
-                src_rows.append(f"{GRAY}○  Stream  : {'Chưa bật' if vi else 'Off'}{RESET}")
+            src_rows.append(f"{GRAY}○  Stream  : {'Chưa cài' if vi else 'Not set'}{RESET}")
 
-            if has_webhook:
-                if self.webhook and self.webhook.running:
-                    sec_s = "HMAC" if self.webhook.secret else ("nội bộ" if vi else "local")
-                    src_rows.append(
-                        f"{GREEN}●{RESET}  Webhook : {GREEN}{self.webhook.host}:{self.webhook.port}{RESET} {DIM}({sec_s}){RESET}"
-                    )
-                else:
-                    err = self.webhook.last_error if self.webhook else ""
-                    src_rows.append(f"{RED}×{RESET}  Webhook : {RED}{err or ('Chưa chạy' if vi else 'Stopped')}{RESET}")
+        if has_webhook:
+            wh = self.webhook
+            port = wh.port if wh else int(src.get("webhook_port") or 8788)
+            host = wh.host if wh else str(src.get("webhook_host") or "127.0.0.1")
+            if not wh or not wh.running:
+                err_lbl = f"{'Lỗi mở cổng' if vi else 'Bind error'} :{port}"
+                src_rows.append(f"{RED}×{RESET}  Webhook : {RED}{err_lbl}{RESET}")
+            elif wh.received_count > 0:
+                at_s = f" ({wh.last_received_at})" if wh.last_received_at else ""
+                unit = "gói" if vi else "pkt"
+                line = f"{GREEN}●{RESET}  Webhook : {GREEN}:{port} · {wh.received_count} {unit}{at_s}{RESET}"
+                if not compact_sidebar:
+                    sec_s = "HMAC" if wh.secret else ("nội bộ" if vi else "local")
+                    line += f" {DIM}({host} · {sec_s}){RESET}"
+                src_rows.append(line)
+            elif wh.last_auth_error:
+                src_rows.append(
+                    f"{RED}×{RESET}  Webhook : {RED}{'Sai Secret' if vi else 'Bad secret'} (:{port}){RESET}"
+                )
             else:
-                src_rows.append(f"{GRAY}○  Webhook : {'Chưa bật' if vi else 'Off'}{RESET}")
+                wait_lbl = f"Chờ POST :{port} (0 gói)" if vi else f"Waiting :{port} (0 pkt)"
+                line = f"{YELLOW}◐{RESET}  Webhook : {YELLOW}{wait_lbl}{RESET}"
+                if not compact_sidebar:
+                    sec_s = "có HMAC · chờ tín hiệu" if (vi and wh.secret) else (
+                        "HMAC on · awaiting POST" if wh.secret else (
+                            "cổng cục bộ · chưa gắn nguồn" if vi else "local port · no source yet"
+                        )
+                    )
+                    line += f" {DIM}({host} · {sec_s}){RESET}"
+                    src_rows.append(line)
+                else:
+                    src_rows.append(line)
+                    if wh.secret:
+                        sub = f"{host} · có HMAC · chờ tín hiệu" if vi else f"{host} · HMAC on · awaiting POST"
+                    else:
+                        sub = "Cổng cục bộ · chưa gắn nguồn" if vi else "Local port · no source yet"
+                    src_rows.append(f"   {DIM}{sub}{RESET}")
+        else:
+            src_rows.append(f"{GRAY}○  Webhook : {'Chưa cài' if vi else 'Not set'}{RESET}")
+
+        if not has_stream and not has_webhook:
+            src_rows.append(
+                f"   {DIM}{'Gõ /source để nối Stream / Webhook' if vi else 'Type /source to connect Stream / Webhook'}{RESET}"
+            )
 
         # ── 3. Sizing & Protection ──
         if vi:
@@ -911,44 +992,113 @@ class LuxBotApp:
     def cmd_source(self) -> None:
         vi = self.is_vi
         src = dict(self.cfg.get("source") or {})
+        has_stream = bool(src.get("stream_enabled") and str(src.get("stream_url") or "").strip())
+        has_wh = bool(src.get("webhook_enabled"))
+        exit_on = bool(src.get("close_on_exit_signal"))
+
+        opts: list[tuple[str, str]] = [
+            (
+                "Luồng Stream (SSE / WebSocket)" if vi else "Outbound Stream (SSE / WebSocket)",
+                self._stream_status_summary(),
+            ),
+            (
+                "Webhook cục bộ (HTTP POST)" if vi else "Local HTTP Webhook Server",
+                self._webhook_status_summary(),
+            ),
+            (
+                "Đóng vị thế theo tín hiệu thoát" if vi else "Auto-close on exit signal",
+                ("Đang bật — bấm để tắt" if exit_on else "Đang tắt — bấm để bật")
+                if vi
+                else ("Currently ON — toggle off" if exit_on else "Currently OFF — toggle on"),
+            ),
+        ]
+        has_any_src = has_stream or has_wh
+        if has_any_src:
+            opts.append(
+                (
+                    "Tắt nguồn nhận tín hiệu" if vi else "Disable signal source",
+                    "Tắt Stream, Webhook hoặc tất cả" if vi else "Turn off Stream, Webhook, or both",
+                )
+            )
+        opts.append(("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"))
+
         idx = pick_option(
             header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /source{RESET}",
             header_right=f"{GRAY}{'Nguồn tín hiệu JSON' if vi else 'JSON Signal Sources'}{RESET}",
-            prompt_title="Chọn cách LuxBot nhận tín hiệu" if vi else "Choose how LuxBot receives JSON signals",
-            options=[
-                ("Luồng Stream (SSE / WebSocket)" if vi else "Outbound Stream (SSE / WebSocket)", "Chủ động nối tới URL nguồn tín hiệu" if vi else "Connect out to an SSE or WebSocket URL"),
-                ("Máy chủ Webhook cục bộ (HTTP POST)" if vi else "Local HTTP Webhook Server", "Mở cổng cục bộ nhận gói JSON POST" if vi else "Listen locally on /webhook with HMAC/Bearer"),
-                ("Bật cả Stream + Webhook" if vi else "Enable both Stream & Webhook", "Chạy song song & tự lọc trùng signal_id" if vi else "Dual transport with automatic deduplication"),
-                ("Tắt tất cả nguồn nhận" if vi else "Disable all sources", ""),
-                ("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"),
-            ],
-            hint="↑ / ↓ hoặc bấm 1–5 + Enter · Esc quay lại" if vi else "Arrows or 1–5 + Enter · Esc back",
+            prompt_title="Quản lý nguồn nhận tín hiệu" if vi else "Manage JSON Signal Sources",
+            options=opts,
+            hint=f"↑ / ↓ hoặc bấm 1–{len(opts)} + Enter · Esc quay lại"
+            if vi
+            else f"Arrows or 1–{len(opts)} + Enter · Esc back",
             default_index=0,
             allow_escape=True,
         )
-        if idx < 0 or idx == 4:
+        if idx < 0 or idx == len(opts) - 1:
             self.paint_dashboard(clear=True)
             return
 
-        if idx == 3:
-            src["stream_enabled"] = False
-            src["webhook_enabled"] = False
+        if idx == 2:
+            src["close_on_exit_signal"] = not exit_on
             self.cfg["source"] = src
             save_config(self.cfg, self.config_path)
-            self.start_listeners()
-            self._set_notice("ok", "Đã tắt các nguồn nhận tín hiệu." if vi else "All signal sources disabled.")
+            state_txt = (
+                ("Đã BẬT tự đóng theo tín hiệu thoát." if not exit_on else "Đã TẮT tự đóng theo tín hiệu thoát.")
+                if vi
+                else ("Auto-close on exit signal enabled." if not exit_on else "Auto-close on exit signal disabled.")
+            )
+            self._set_notice("ok", state_txt)
             self.paint_dashboard(clear=True)
             return
 
-        use_stream = idx in (0, 2)
-        use_wh = idx in (1, 2)
+        if has_any_src and idx == 3:
+            off_opts: list[tuple[str, str]] = []
+            off_keys: list[str] = []
+            if has_stream:
+                off_opts.append(("Tắt luồng Stream" if vi else "Disable Stream", self._stream_status_summary()))
+                off_keys.append("stream")
+            if has_wh:
+                off_opts.append(("Tắt Webhook cục bộ" if vi else "Disable Local Webhook", self._webhook_status_summary()))
+                off_keys.append("webhook")
+            if has_stream and has_wh:
+                off_opts.append(("Tắt cả hai nguồn" if vi else "Disable both sources", ""))
+                off_keys.append("all")
+            off_opts.append(("Quay lại" if vi else "Cancel", "Esc"))
+
+            off_pick = pick_option(
+                header_left=f"{BOLD}{BRIGHT_CYAN}◆ LuxBot{RESET} {GRAY}· /source{RESET}",
+                header_right=f"{GRAY}{'Tắt nguồn nhận' if vi else 'Disable Source'}{RESET}",
+                prompt_title="Chọn nguồn tín hiệu muốn tắt" if vi else "Select signal source to disable",
+                options=off_opts,
+                hint="↑ / ↓ + Enter · Esc hủy" if vi else "Arrows + Enter · Esc cancel",
+                allow_escape=True,
+            )
+            if 0 <= off_pick < len(off_keys):
+                choice = off_keys[off_pick]
+                if choice in ("stream", "all"):
+                    src["stream_enabled"] = False
+                if choice in ("webhook", "all"):
+                    src["webhook_enabled"] = False
+                self.cfg["source"] = src
+                save_config(self.cfg, self.config_path)
+                self.start_listeners()
+                if choice == "stream":
+                    self._set_notice("ok", "Đã tắt luồng Stream." if vi else "Stream disabled.")
+                elif choice == "webhook":
+                    self._set_notice("ok", "Đã tắt máy chủ Webhook cục bộ." if vi else "Local Webhook disabled.")
+                else:
+                    self._set_notice("ok", "Đã tắt toàn bộ nguồn nhận tín hiệu." if vi else "All signal sources disabled.")
+            self.paint_dashboard(clear=True)
+            return
+
+        use_stream = idx == 0
+        use_wh = idx == 1
         clear_screen()
         w = min(76, term_width())
         print()
         print(
             render_box(
                 [
-                    f"{BOLD}{WHITE}{'Thiết lập thông số kết nối' if vi else 'Configure Signal Connection'}{RESET}",
+                    f"{BOLD}{WHITE}{('Cài đặt luồng Stream (SSE / WebSocket)' if use_stream else 'Cài đặt Webhook cục bộ (HTTP POST)') if vi else ('Configure Outbound Stream (SSE / WebSocket)' if use_stream else 'Configure Local HTTP Webhook')}{RESET}",
                     f"{DIM}{'Nhấn Enter giữ giá trị [ ] · Nhấn Esc bất kỳ lúc nào để quay lại.' if vi else 'Press Enter to keep [ ] · Press Esc anytime to return.'}{RESET}",
                 ],
                 title="Nguồn tín hiệu (/source)" if vi else "Signal Source (/source)",
@@ -958,7 +1108,6 @@ class LuxBotApp:
         )
         print()
 
-        src["stream_enabled"] = use_stream
         if use_stream:
             s_url = read_prompt(
                 "URL luồng tín hiệu (SSE https://... hoặc WS wss://...)" if vi else "Stream URL (SSE https://... or WS wss://...)",
@@ -967,7 +1116,11 @@ class LuxBotApp:
             if s_url is None:
                 self.paint_dashboard(clear=True)
                 return
-            src["stream_url"] = s_url
+            s_url = s_url.strip()
+            if not s_url:
+                self._set_notice("warn", "Chưa nhập URL luồng Stream." if vi else "Stream URL cannot be empty.")
+                self.paint_dashboard(clear=True)
+                return
             masked_tok = _mask_key(str(src.get("stream_api_key") or ""), empty_label="chưa cài" if vi else "not set")
             new_tok = read_secret(
                 f"  API Key / Bearer Token (Enter giữ [{masked_tok}] · Esc hủy): "
@@ -977,19 +1130,19 @@ class LuxBotApp:
             if new_tok is None:
                 self.paint_dashboard(clear=True)
                 return
+            src["stream_enabled"] = True
+            src["stream_url"] = s_url
             if new_tok:
                 src["stream_api_key"] = new_tok
 
-        src["webhook_enabled"] = use_wh
         if use_wh:
             wh_host = read_prompt(
-                "Địa chỉ bind (mặc định 127.0.0.1)" if vi else "Bind host",
+                "Địa chỉ bind (127.0.0.1 nội bộ / 0.0.0.0 mở cổng)" if vi else "Bind host (127.0.0.1 local / 0.0.0.0 public)",
                 default=str(src.get("webhook_host") or "127.0.0.1"),
             )
             if wh_host is None:
                 self.paint_dashboard(clear=True)
                 return
-            src["webhook_host"] = wh_host
             wh_port = read_prompt(
                 "Cổng lắng nghe (port)" if vi else "Bind port",
                 default=str(src.get("webhook_port") or 8788),
@@ -997,39 +1150,35 @@ class LuxBotApp:
             if wh_port is None:
                 self.paint_dashboard(clear=True)
                 return
-            try:
-                src["webhook_port"] = int(wh_port)
-            except ValueError:
-                src["webhook_port"] = 8788
             masked_wh = _mask_key(str(src.get("webhook_secret") or ""), empty_label="không khóa" if vi else "none")
             wh_sec = read_secret(
-                f"  Secret HMAC/Bearer (Enter giữ [{masked_wh}], '-' để bỏ · Esc hủy): "
+                f"  Secret HMAC/Bearer (Enter giữ [{masked_wh}], '-' bỏ khóa · Esc hủy): "
                 if vi
                 else f"  Webhook HMAC/Bearer Secret (Enter keep [{masked_wh}], '-' clear · Esc cancel): "
             )
             if wh_sec is None:
                 self.paint_dashboard(clear=True)
                 return
+            src["webhook_enabled"] = True
+            src["webhook_host"] = wh_host.strip() or "127.0.0.1"
+            try:
+                src["webhook_port"] = int(wh_port)
+            except ValueError:
+                src["webhook_port"] = 8788
             if wh_sec == "-":
                 src["webhook_secret"] = ""
             elif wh_sec:
                 src["webhook_secret"] = wh_sec
 
-        en_exit = read_prompt(
-            "Tự đóng vị thế khi nhận tín hiệu thoát (tpsl.hit / close)? (y/n)"
-            if vi
-            else "Close open position on external exit/tpsl.hit signal? (y/n)",
-            default="y" if src.get("close_on_exit_signal") else "n",
-        )
-        if en_exit is None:
-            self.paint_dashboard(clear=True)
-            return
-        src["close_on_exit_signal"] = en_exit.lower().startswith("y")
-
         self.cfg["source"] = src
         save_config(self.cfg, self.config_path)
         self.start_listeners()
-        self._set_notice("ok", "Đã lưu và khởi động lại bộ nhận tín hiệu." if vi else "Signal sources saved and started.")
+        self._set_notice(
+            "ok",
+            ("Đã lưu cấu hình luồng Stream — đang kết nối…" if use_stream else "Đã mở máy chủ Webhook — đang chờ tín hiệu POST.")
+            if vi
+            else ("Stream source saved — connecting…" if use_stream else "Local Webhook started — waiting for POST signals."),
+        )
         self.paint_dashboard(clear=True)
 
     def cmd_position(self) -> None:

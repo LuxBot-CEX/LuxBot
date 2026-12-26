@@ -5,6 +5,7 @@ import hmac
 import json
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -398,6 +399,91 @@ class LuxBotStandaloneTests(unittest.TestCase):
             self.assertEqual(ex_res.get("slot"), 2)
             self.assertIn("BTCUSDT", eng._positions)
             self.assertNotIn("ETHUSDT", eng._positions)
+
+    def test_signal_source_four_states_and_realtime_callback(self) -> None:
+        from luxbot.cli import LuxBotApp
+        from luxbot.signals import SignalStreamClient
+        from luxbot.ui import strip_ansi, visible_len
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "config.json"
+            app = LuxBotApp(cfg_p)
+            app.cfg["lang"] = "vi"
+
+            # 1) Both off -> gray "Chưa cài"
+            txt0 = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
+            self.assertIn("○  Stream  : Chưa cài", txt0)
+            self.assertIn("○  Webhook : Chưa cài", txt0)
+
+            # 2) Webhook listening with 0 packets -> yellow waiting (NOT green ●)
+            state_hits: list[int] = []
+            app.cfg["source"]["webhook_enabled"] = True
+            wh = LocalWebhookServer(
+                host="127.0.0.1",
+                port=0,
+                secret="sec123",
+                on_signal=app.engine.handle_signal,
+                on_state_change=lambda: state_hits.append(1),
+            )
+            self.assertTrue(wh.start())
+            app.webhook = wh
+            try:
+                txt_wait = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
+                self.assertIn(f"◐  Webhook : Chờ POST :{wh.port} (0 gói)", txt_wait)
+                self.assertNotIn(f"●  Webhook", txt_wait)
+
+                # Bad secret -> red "Sai Secret"
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{wh.port}/webhook",
+                    data=b'{"event":"ping"}',
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 401)
+                ctx_err.exception.close()
+                txt_bad = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
+                self.assertIn(f"×  Webhook : Sai Secret (:{wh.port})", txt_bad)
+
+                # Valid heartbeat POST -> turns green ● with packet count + timestamp & fires callback
+                ok_req = urllib.request.Request(
+                    f"http://127.0.0.1:{wh.port}/webhook",
+                    data=b'{"event":"ping"}',
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer sec123"},
+                )
+                with urllib.request.urlopen(ok_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(wh.received_count, 1)
+                self.assertTrue(len(state_hits) >= 2)
+                txt_ok = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
+                self.assertIn(f"●  Webhook : :{wh.port} · 1 gói", txt_ok)
+            finally:
+                wh.stop()
+
+            # 3) Stream states: connecting -> connected -> auth_error -> error + strict box widths
+            app.cfg["source"]["stream_enabled"] = True
+            app.cfg["source"]["stream_url"] = "https://example.invalid/stream"
+            st = SignalStreamClient(url="https://example.invalid/stream", on_signal=app.engine.handle_signal)
+            app.stream = st
+
+            st.status_kind, st.connected = "connecting", False
+            self.assertIn("…  Stream  : Đang kết nối…", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+
+            st.status_kind, st.connected, st.transport = "connected", True, "SSE"
+            self.assertIn("●  Stream  : Đã kết nối (SSE)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+
+            st.status_kind, st.connected, st.last_error = "auth_error", False, "HTTP 401"
+            self.assertIn("×  Stream  : Sai khóa (HTTP 401)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+
+            st.status_kind, st.connected, st.last_error = "error", False, "Timeout"
+            for lang in ("vi", "en"):
+                app.cfg["lang"] = lang
+                for w_test in (118, 84):
+                    rendered = app.render_dashboard_text(probe_live=False, width=w_test, height=28)
+                    for ln in [strip_ansi(x) for x in rendered.splitlines() if strip_ansi(x).startswith(("╭", "│", "╰"))]:
+                        self.assertEqual(visible_len(ln), w_test, f"Width mismatch ({lang}, w={w_test}): {ln!r}")
 
 
 if __name__ == "__main__":
