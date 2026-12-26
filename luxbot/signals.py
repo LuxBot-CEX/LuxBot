@@ -610,7 +610,7 @@ class SignalStreamClient:
         if isinstance(obj, dict) and event_hint and "event" not in obj and "type" not in obj:
             obj["event"] = event_hint
         if isinstance(obj, dict) and str(obj.get("event") or obj.get("type") or "").lower() == "revoked":
-            self._log("[STREAM] Stream API key was rotated/revoked by upstream — stopping stream.")
+            self._log("[SIGNAL-API] API key was rotated/revoked by upstream — stopping connection.")
             self._stop.set()
             self._set_state(
                 status_kind="auth_error",
@@ -646,7 +646,7 @@ class SignalStreamClient:
                     connected=False,
                     last_error="EOF",
                 )
-                self._log(f"[STREAM] Stream closed by server — reconnecting in {backoff:.1f}s")
+                self._log(f"[SIGNAL-API] Connection closed by server — reconnecting in {backoff:.1f}s")
                 self._stop.wait(backoff)
             except _StreamAuthError as exc:
                 if self._stop.is_set():
@@ -658,7 +658,7 @@ class SignalStreamClient:
                     connected=False,
                     last_error=short,
                 )
-                self._log(f"[STREAM] Authentication failed ({short}) — retrying in {backoff:.1f}s")
+                self._log(f"[SIGNAL-API] Authentication failed ({short}) — retrying in {backoff:.1f}s")
                 self._stop.wait(backoff)
                 backoff = min(30.0, backoff * 2.0)
             except urllib.error.HTTPError as exc:
@@ -672,7 +672,7 @@ class SignalStreamClient:
                     connected=False,
                     last_error=short,
                 )
-                self._log(f"[STREAM] Disconnected ({short}) — retrying in {backoff:.1f}s")
+                self._log(f"[SIGNAL-API] Disconnected ({short}) — retrying in {backoff:.1f}s")
                 self._stop.wait(backoff)
                 backoff = min(30.0, backoff * 1.8)
             except Exception as exc:
@@ -685,7 +685,7 @@ class SignalStreamClient:
                     connected=False,
                     last_error=short,
                 )
-                self._log(f"[STREAM] Disconnected: {exc} — retrying in {backoff:.1f}s")
+                self._log(f"[SIGNAL-API] Disconnected: {exc} — retrying in {backoff:.1f}s")
                 self._stop.wait(backoff)
                 backoff = min(30.0, backoff * 1.8)
         if self.status_kind != "auth_error":
@@ -709,7 +709,7 @@ class SignalStreamClient:
                 last_error="",
                 transport="SSE",
             )
-            self._log(f"[STREAM] Connected to SSE stream: {self.url}")
+            self._log(f"[SIGNAL-API] Connected (SSE): {self.url}")
             ev_name = ""
             data_parts: list[str] = []
             while not self._stop.is_set():
@@ -799,7 +799,7 @@ class SignalStreamClient:
             last_error="",
             transport="WS",
         )
-        self._log(f"[STREAM] Connected to WebSocket stream: {self.url}")
+        self._log(f"[SIGNAL-API] Connected (WS): {self.url}")
 
         reader = _SocketReader(sock, rest)
         fragments: list[bytes] = []

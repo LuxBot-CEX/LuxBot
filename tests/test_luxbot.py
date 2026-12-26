@@ -410,10 +410,10 @@ class LuxBotStandaloneTests(unittest.TestCase):
             app = LuxBotApp(cfg_p)
             app.cfg["lang"] = "vi"
 
-            # 1) Both off -> gray "Chưa cài"
+            # 1) Both off -> gray "Chưa cài" / "Đang tắt"
             txt0 = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
-            self.assertIn("○  Stream  : Chưa cài", txt0)
-            self.assertIn("○  Webhook : Chưa cài", txt0)
+            self.assertIn("○  Signal API: Chưa cài", txt0)
+            self.assertIn("○  Webhook   : Đang tắt", txt0)
 
             # 2) Webhook listening with 0 packets -> yellow waiting (NOT green ●)
             state_hits: list[int] = []
@@ -429,8 +429,8 @@ class LuxBotStandaloneTests(unittest.TestCase):
             app.webhook = wh
             try:
                 txt_wait = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
-                self.assertIn(f"◐  Webhook : Chờ POST :{wh.port} (0 gói)", txt_wait)
-                self.assertNotIn(f"●  Webhook", txt_wait)
+                self.assertIn(f"◐  Webhook   : Chờ POST :{wh.port} (0 gói)", txt_wait)
+                self.assertNotIn("●  Webhook", txt_wait)
 
                 # Bad secret -> red "Sai Secret"
                 bad_req = urllib.request.Request(
@@ -444,7 +444,7 @@ class LuxBotStandaloneTests(unittest.TestCase):
                 self.assertEqual(ctx_err.exception.code, 401)
                 ctx_err.exception.close()
                 txt_bad = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
-                self.assertIn(f"×  Webhook : Sai Secret (:{wh.port})", txt_bad)
+                self.assertIn(f"×  Webhook   : Sai Secret (:{wh.port})", txt_bad)
 
                 # Valid heartbeat POST -> turns green ● with packet count + timestamp & fires callback
                 ok_req = urllib.request.Request(
@@ -458,24 +458,28 @@ class LuxBotStandaloneTests(unittest.TestCase):
                 self.assertEqual(wh.received_count, 1)
                 self.assertTrue(len(state_hits) >= 2)
                 txt_ok = strip_ansi(app.render_dashboard_text(probe_live=False, width=118, height=28))
-                self.assertIn(f"●  Webhook : :{wh.port} · 1 gói", txt_ok)
+                self.assertIn(f"●  Webhook   : :{wh.port} · 1 gói", txt_ok)
             finally:
                 wh.stop()
 
-            # 3) Stream states: connecting -> connected -> auth_error -> error + strict box widths
+            # 3) Signal API only (Webhook off -> Webhook row hidden for a cleaner overview)
+            app.cfg["source"]["webhook_enabled"] = False
+            app.webhook = None
             app.cfg["source"]["stream_enabled"] = True
             app.cfg["source"]["stream_url"] = "https://example.invalid/stream"
             st = SignalStreamClient(url="https://example.invalid/stream", on_signal=app.engine.handle_signal)
             app.stream = st
 
             st.status_kind, st.connected = "connecting", False
-            self.assertIn("…  Stream  : Đang kết nối…", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+            txt_conn = strip_ansi(app.render_dashboard_text(width=118, height=28))
+            self.assertIn("…  Signal API: Đang kết nối…", txt_conn)
+            self.assertNotIn("Webhook   :", txt_conn)
 
             st.status_kind, st.connected, st.transport = "connected", True, "SSE"
-            self.assertIn("●  Stream  : Đã kết nối (SSE)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+            self.assertIn("●  Signal API: Đã kết nối (SSE)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
 
             st.status_kind, st.connected, st.last_error = "auth_error", False, "HTTP 401"
-            self.assertIn("×  Stream  : Sai khóa (HTTP 401)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
+            self.assertIn("×  Signal API: Sai khóa (HTTP 401)", strip_ansi(app.render_dashboard_text(width=118, height=28)))
 
             st.status_kind, st.connected, st.last_error = "error", False, "Timeout"
             for lang in ("vi", "en"):

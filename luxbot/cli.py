@@ -75,7 +75,7 @@ WIDE_MIN_WIDTH = 102
 
 SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("/api", "Configure Binance Futures API 1 & API 2 (Live / Demo)"),
-    ("/source", "Configure SSE / WebSocket stream or local Webhook"),
+    ("/source", "Configure Signal API (SSE/WS) or local Webhook"),
     ("/position", "Configure capital, SL risk, leverage & slippage guard"),
     ("/arm", "Enable automatic order execution"),
     ("/disarm", "Pause order execution (keep listeners running)"),
@@ -89,7 +89,7 @@ SLASH_COMMANDS_EN: tuple[tuple[str, str], ...] = (
 
 SLASH_COMMANDS_VI: tuple[tuple[str, str], ...] = (
     ("/api", "Quản lý khóa API 1 & API 2 Binance Futures (Sàn thật / Demo)"),
-    ("/source", "Cài đặt nguồn nhận tín hiệu (Stream SSE/WS hoặc Webhook)"),
+    ("/source", "Cài đặt Signal API (SSE/WS) hoặc Webhook cục bộ"),
     ("/position", "Cài đặt vốn, rủi ro chạm SL, đòn bẩy & giới hạn trượt giá"),
     ("/arm", "Bật chế độ tự động đặt lệnh lên sàn"),
     ("/disarm", "Tạm dừng đặt lệnh (vẫn giữ kết nối lắng nghe tín hiệu)"),
@@ -337,7 +337,7 @@ class LuxBotApp:
                     f"{BOLD}{WHITE}Bắt đầu nhanh (3 bước):{RESET}",
                     "",
                     f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Gắn khóa API 1 / API 2 Binance Futures (nên thử Demo trước)",
-                    f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Nối luồng Stream (SSE / WebSocket) hoặc bật Webhook",
+                    f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Nối Signal API (URL + Key) hoặc bật Webhook cục bộ",
                     f"  {BRIGHT_CYAN}3.{RESET} {BOLD}/position{RESET} Chỉnh mức rủi ro SL & đòn bẩy — rồi gõ {BOLD}/arm{RESET}",
                     "",
                     f"{DIM}Mọi tín hiệu nhận được và lệnh khớp sẽ tự động cuộn tại khung này.{RESET}",
@@ -346,7 +346,7 @@ class LuxBotApp:
                 f"{BOLD}{WHITE}Quick Start (3 steps):{RESET}",
                 "",
                 f"  {GREEN if has_api else BRIGHT_CYAN}{'✓' if has_api else '1.'}{RESET} {BOLD}/api{RESET}      Connect API 1 / API 2 Binance Futures (Live or Demo)",
-                f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Connect an SSE / WebSocket stream or local Webhook",
+                f"  {GREEN if has_source else BRIGHT_CYAN}{'✓' if has_source else '2.'}{RESET} {BOLD}/source{RESET}   Connect Signal API (URL + Key) or local Webhook",
                 f"  {BRIGHT_CYAN}3.{RESET} {BOLD}/position{RESET} Tune SL risk & leverage — then type {BOLD}/arm{RESET}",
                 "",
                 f"{DIM}Incoming signals and order executions stream live inside this pane.{RESET}",
@@ -581,21 +581,21 @@ class LuxBotApp:
             st = self.stream
             if st and st.connected:
                 proto = st.transport or ("WS" if stream_url_s.lower().startswith(("ws://", "wss://")) else "SSE")
-                line = f"{GREEN}●{RESET}  Stream  : {GREEN}{'Đã kết nối' if vi else 'Connected'} ({proto}){RESET}"
+                line = f"{GREEN}●{RESET}  Signal API: {GREEN}{'Đã kết nối' if vi else 'Connected'} ({proto}){RESET}"
             elif st and st.status_kind == "auth_error":
                 err = st.last_error or "401"
-                line = f"{RED}×{RESET}  Stream  : {RED}{'Sai khóa' if vi else 'Auth error'} ({err}){RESET}"
+                line = f"{RED}×{RESET}  Signal API: {RED}{'Sai khóa' if vi else 'Auth error'} ({err}){RESET}"
             elif st and st.status_kind == "error":
                 err = st.last_error
                 err_tail = f" {DIM}({err}){RESET}" if err else ""
-                line = f"{RED}×{RESET}  Stream  : {RED}{'Mất kết nối' if vi else 'Disconnected'}{RESET}{err_tail}"
+                line = f"{RED}×{RESET}  Signal API: {RED}{'Mất kết nối' if vi else 'Disconnected'}{RESET}{err_tail}"
             else:
-                line = f"{YELLOW}…{RESET}  Stream  : {YELLOW}{'Đang kết nối…' if vi else 'Connecting…'}{RESET}"
+                line = f"{YELLOW}…{RESET}  Signal API: {YELLOW}{'Đang kết nối…' if vi else 'Connecting…'}{RESET}"
             if not compact_sidebar:
                 line += f" {DIM}{stream_url_s}{RESET}"
             src_rows.append(line)
         else:
-            src_rows.append(f"{GRAY}○  Stream  : {'Chưa cài' if vi else 'Not set'}{RESET}")
+            src_rows.append(f"{GRAY}○  Signal API: {'Chưa cài' if vi else 'Not set'}{RESET}")
 
         if has_webhook:
             wh = self.webhook
@@ -603,22 +603,22 @@ class LuxBotApp:
             host = wh.host if wh else str(src.get("webhook_host") or "127.0.0.1")
             if not wh or not wh.running:
                 err_lbl = f"{'Lỗi mở cổng' if vi else 'Bind error'} :{port}"
-                src_rows.append(f"{RED}×{RESET}  Webhook : {RED}{err_lbl}{RESET}")
+                src_rows.append(f"{RED}×{RESET}  Webhook   : {RED}{err_lbl}{RESET}")
             elif wh.received_count > 0:
                 at_s = f" ({wh.last_received_at})" if wh.last_received_at else ""
                 unit = "gói" if vi else "pkt"
-                line = f"{GREEN}●{RESET}  Webhook : {GREEN}:{port} · {wh.received_count} {unit}{at_s}{RESET}"
+                line = f"{GREEN}●{RESET}  Webhook   : {GREEN}:{port} · {wh.received_count} {unit}{at_s}{RESET}"
                 if not compact_sidebar:
                     sec_s = "HMAC" if wh.secret else ("nội bộ" if vi else "local")
                     line += f" {DIM}({host} · {sec_s}){RESET}"
                 src_rows.append(line)
             elif wh.last_auth_error:
                 src_rows.append(
-                    f"{RED}×{RESET}  Webhook : {RED}{'Sai Secret' if vi else 'Bad secret'} (:{port}){RESET}"
+                    f"{RED}×{RESET}  Webhook   : {RED}{'Sai Secret' if vi else 'Bad secret'} (:{port}){RESET}"
                 )
             else:
                 wait_lbl = f"Chờ POST :{port} (0 gói)" if vi else f"Waiting :{port} (0 pkt)"
-                line = f"{YELLOW}◐{RESET}  Webhook : {YELLOW}{wait_lbl}{RESET}"
+                line = f"{YELLOW}◐{RESET}  Webhook   : {YELLOW}{wait_lbl}{RESET}"
                 if not compact_sidebar:
                     sec_s = "có HMAC · chờ tín hiệu" if (vi and wh.secret) else (
                         "HMAC on · awaiting POST" if wh.secret else (
@@ -634,12 +634,12 @@ class LuxBotApp:
                     else:
                         sub = "Cổng cục bộ · chưa gắn nguồn" if vi else "Local port · no source yet"
                     src_rows.append(f"   {DIM}{sub}{RESET}")
-        else:
-            src_rows.append(f"{GRAY}○  Webhook : {'Chưa cài' if vi else 'Not set'}{RESET}")
+        elif not has_stream:
+            src_rows.append(f"{GRAY}○  Webhook   : {'Đang tắt' if vi else 'Off'}{RESET}")
 
         if not has_stream and not has_webhook:
             src_rows.append(
-                f"   {DIM}{'Gõ /source để nối Stream / Webhook' if vi else 'Type /source to connect Stream / Webhook'}{RESET}"
+                f"   {DIM}{'Gõ /source nối Signal API hoặc Webhook' if vi else 'Type /source for Signal API / Webhook'}{RESET}"
             )
 
         # ── 3. Sizing & Protection ──
@@ -996,15 +996,20 @@ class LuxBotApp:
         has_wh = bool(src.get("webhook_enabled"))
         exit_on = bool(src.get("close_on_exit_signal"))
 
+        stream_desc = (
+            self._stream_status_summary()
+            if has_stream
+            else ("Chưa cài · máy cá nhân (URL + Key)" if vi else "Not set · desktop (URL + API Key)")
+        )
+        wh_desc = (
+            self._webhook_status_summary()
+            if has_wh
+            else ("Đang tắt · TradingView / VPS" if vi else "Off · TradingView / VPS / local")
+        )
+
         opts: list[tuple[str, str]] = [
-            (
-                "Luồng Stream (SSE / WebSocket)" if vi else "Outbound Stream (SSE / WebSocket)",
-                self._stream_status_summary(),
-            ),
-            (
-                "Webhook cục bộ (HTTP POST)" if vi else "Local HTTP Webhook Server",
-                self._webhook_status_summary(),
-            ),
+            ("Signal API (SSE / WS)", stream_desc),
+            ("Webhook cục bộ (POST)" if vi else "Local Webhook (POST)", wh_desc),
             (
                 "Đóng vị thế theo tín hiệu thoát" if vi else "Auto-close on exit signal",
                 ("Đang bật — bấm để tắt" if exit_on else "Đang tắt — bấm để bật")
@@ -1017,7 +1022,7 @@ class LuxBotApp:
             opts.append(
                 (
                     "Tắt nguồn nhận tín hiệu" if vi else "Disable signal source",
-                    "Tắt Stream, Webhook hoặc tất cả" if vi else "Turn off Stream, Webhook, or both",
+                    "Tắt Signal API hoặc Webhook" if vi else "Turn off Signal API or Webhook",
                 )
             )
         opts.append(("Quay lại màn hình chính" if vi else "Back to dashboard", "Esc"))
@@ -1054,7 +1059,7 @@ class LuxBotApp:
             off_opts: list[tuple[str, str]] = []
             off_keys: list[str] = []
             if has_stream:
-                off_opts.append(("Tắt luồng Stream" if vi else "Disable Stream", self._stream_status_summary()))
+                off_opts.append(("Tắt Signal API" if vi else "Disable Signal API", self._stream_status_summary()))
                 off_keys.append("stream")
             if has_wh:
                 off_opts.append(("Tắt Webhook cục bộ" if vi else "Disable Local Webhook", self._webhook_status_summary()))
@@ -1082,7 +1087,7 @@ class LuxBotApp:
                 save_config(self.cfg, self.config_path)
                 self.start_listeners()
                 if choice == "stream":
-                    self._set_notice("ok", "Đã tắt luồng Stream." if vi else "Stream disabled.")
+                    self._set_notice("ok", "Đã tắt kết nối Signal API." if vi else "Signal API disabled.")
                 elif choice == "webhook":
                     self._set_notice("ok", "Đã tắt máy chủ Webhook cục bộ." if vi else "Local Webhook disabled.")
                 else:
@@ -1098,7 +1103,7 @@ class LuxBotApp:
         print(
             render_box(
                 [
-                    f"{BOLD}{WHITE}{('Cài đặt luồng Stream (SSE / WebSocket)' if use_stream else 'Cài đặt Webhook cục bộ (HTTP POST)') if vi else ('Configure Outbound Stream (SSE / WebSocket)' if use_stream else 'Configure Local HTTP Webhook')}{RESET}",
+                    f"{BOLD}{WHITE}{('Kết nối Signal API (SSE / WebSocket)' if use_stream else 'Cài đặt Webhook cục bộ (HTTP POST)') if vi else ('Connect Signal API (SSE / WebSocket)' if use_stream else 'Configure Local HTTP Webhook')}{RESET}",
                     f"{DIM}{'Nhấn Enter giữ giá trị [ ] · Nhấn Esc bất kỳ lúc nào để quay lại.' if vi else 'Press Enter to keep [ ] · Press Esc anytime to return.'}{RESET}",
                 ],
                 title="Nguồn tín hiệu (/source)" if vi else "Signal Source (/source)",
@@ -1110,7 +1115,7 @@ class LuxBotApp:
 
         if use_stream:
             s_url = read_prompt(
-                "URL luồng tín hiệu (SSE https://... hoặc WS wss://...)" if vi else "Stream URL (SSE https://... or WS wss://...)",
+                "URL Signal API (https://... SSE hoặc wss://... WS)" if vi else "Signal API URL (https://... SSE or wss://... WS)",
                 default=str(src.get("stream_url") or ""),
             )
             if s_url is None:
@@ -1118,14 +1123,14 @@ class LuxBotApp:
                 return
             s_url = s_url.strip()
             if not s_url:
-                self._set_notice("warn", "Chưa nhập URL luồng Stream." if vi else "Stream URL cannot be empty.")
+                self._set_notice("warn", "Chưa nhập URL Signal API." if vi else "Signal API URL cannot be empty.")
                 self.paint_dashboard(clear=True)
                 return
             masked_tok = _mask_key(str(src.get("stream_api_key") or ""), empty_label="chưa cài" if vi else "not set")
             new_tok = read_secret(
-                f"  API Key / Bearer Token (Enter giữ [{masked_tok}] · Esc hủy): "
+                f"  Signal API Key (Enter giữ [{masked_tok}] · Esc hủy): "
                 if vi
-                else f"  API Key / Bearer Token (Enter keep [{masked_tok}] · Esc cancel): "
+                else f"  Signal API Key (Enter keep [{masked_tok}] · Esc cancel): "
             )
             if new_tok is None:
                 self.paint_dashboard(clear=True)
@@ -1175,9 +1180,9 @@ class LuxBotApp:
         self.start_listeners()
         self._set_notice(
             "ok",
-            ("Đã lưu cấu hình luồng Stream — đang kết nối…" if use_stream else "Đã mở máy chủ Webhook — đang chờ tín hiệu POST.")
+            ("Đã lưu Signal API — đang kết nối…" if use_stream else "Đã mở máy chủ Webhook — đang chờ tín hiệu POST.")
             if vi
-            else ("Stream source saved — connecting…" if use_stream else "Local Webhook started — waiting for POST signals."),
+            else ("Signal API saved — connecting…" if use_stream else "Local Webhook started — waiting for POST signals."),
         )
         self.paint_dashboard(clear=True)
 

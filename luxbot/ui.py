@@ -230,7 +230,7 @@ def colorize_log_line(raw: str) -> str:
         tcol = RED
     elif any(k in tag_up for k in ("SKIP", "IOC-CANCEL", "DISARMED", "WATCHDOG", "WARN", "CUT")):
         tcol = YELLOW
-    elif any(k in tag_up for k in ("STREAM", "WEBHOOK")):
+    elif any(k in tag_up for k in ("STREAM", "SIGNAL-API", "WEBHOOK")):
         tcol = CYAN
     else:
         tcol = WHITE

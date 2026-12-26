@@ -44,8 +44,9 @@ luxbot
 
 - **100% Local Self-Custody**: Your Binance API Key & Secret live exclusively in `~/.luxbot/config.json` (locked via `chmod 0600` on Linux/macOS and current-user NTFS ACL on Windows). Zero cloud accounts, zero remote relays, zero telemetry.
 - **Dual Signal Transports**:
-  1. **Outbound Stream Client**: Connects to any **SSE (`text/event-stream`)** or **WebSocket (`ws://` / `wss://`)** endpoint with `Authorization: Bearer <token>` / `X-API-Key: <token>` and automatic exponential-backoff reconnect.
-  2. **Built-in Local HTTP Webhook Server**: Listens on `http://127.0.0.1:8788/webhook` with constant-time `HMAC-SHA256` (`sha256=<hex>`) or `Authorization: Bearer <secret>` verification.
+  1. **Signal API Client (Recommended for Desktop)**: Connects out to any real-time **SSE (`text/event-stream`)** or **WebSocket (`ws://` / `wss://`)** Signal API with `Authorization: Bearer <key>` / `X-API-Key: <key>` and automatic reconnect — works immediately behind home NAT without opening ports or renting a VPS.
+  2. **Built-in Local HTTP Webhook Server (TradingView / VPS / Local Scripts)**: Listens on `http://127.0.0.1:8788/webhook` with constant-time `HMAC-SHA256` (`sha256=<hex>`) or `Authorization: Bearer <secret>` verification.
+- **Dual Exchange API Slots (`API 1` + `API 2`)**: Configure up to two Binance Futures accounts; `API 1` fills up to `max_positions` first, and new symbols automatically spill over to `API 2` without duplicating open symbols.
 - **Hardened Execution Safety**:
   - **Live vs. Demo Key Cross-Check**: Probes `https://fapi.binance.com` and `https://demo-fapi.binance.com` before saving so a Live key can never be accidentally attached to Demo mode (or vice versa).
   - **Risk-Based Contract Sizing**: Sizes contracts from your target Stop-Loss loss (`%` of capital or fixed `USDT`) using either Live Available USDT (`%`) or Fixed Equity (`USDT`), respecting exchange `LOT_SIZE`, `PRICE_FILTER`, `MIN_NOTIONAL`, and symbol max leverage brackets.
@@ -59,8 +60,8 @@ Type `/` inside the terminal prompt to reveal the interactive command palette:
 
 | Command | Description |
 | :--- | :--- |
-| `/api` | Select **Binance Futures Live** or **Binance Futures Demo**, verify & save API Key/Secret locally |
-| `/source` | Configure outbound SSE / WebSocket stream URL + token and/or local HTTP Webhook port + secret |
+| `/api` | Configure **API 1 & API 2** (Binance Futures Live or Demo), verify & save API Key/Secret locally |
+| `/source` | Connect a **Signal API** (SSE / WebSocket URL + API Key) or enable the local HTTP Webhook |
 | `/position` | Configure capital base, SL risk (`%` or `USDT`), leverage (`Max` or `Custom`), `LIMIT IOC` slippage `%`, max positions, and session stops |
 | `/arm` | Arm live/demo order execution |
 | `/disarm` | Pause order execution immediately while keeping signal listeners running |
@@ -156,7 +157,7 @@ luxbot
 
 ### Giới thiệu & Cơ chế an toàn
 
-**LuxBot** là trình thực thi lệnh Futures mã nguồn mở chạy **100% cục bộ** trên máy cá nhân hoặc VPS của bạn (Windows, macOS, Linux). LuxBot độc lập hoàn toàn với mọi nền tảng phát tín hiệu: nhận gói JSON tiêu chuẩn qua **luồng SSE / WebSocket** hoặc **Local HTTP Webhook** và tự động tính khối lượng, kiểm soát trượt giá, đặt lệnh kèm bảo vệ **SL-First** trực tiếp lên **Binance Futures USDT-M (Sàn thật & Demo)**.
+**LuxBot** là trình thực thi lệnh Futures mã nguồn mở chạy **100% cục bộ** trên máy cá nhân hoặc VPS của bạn (Windows, macOS, Linux). LuxBot độc lập hoàn toàn với mọi nền tảng phát tín hiệu: nhận gói JSON tiêu chuẩn qua **Signal API (SSE / WebSocket — khuyên dùng cho máy cá nhân)** hoặc **Local HTTP Webhook (TradingView / VPS / script nội bộ)**, hỗ trợ **2 khe API sàn (`API 1` + `API 2` tràn lệnh)** và tự động tính khối lượng, kiểm soát trượt giá, đặt lệnh kèm bảo vệ **SL-First** trực tiếp lên **Binance Futures USDT-M (Sàn thật & Demo)**.
 
 - **Tự quản khóa API 100% trên máy cục bộ**: Khóa API Binance chỉ lưu tại `~/.luxbot/config.json` (khóa quyền đọc `0600` trên Linux/macOS và NTFS ACL trên Windows). Không tài khoản đám mây, không máy chủ trung gian, không thu thập dữ liệu.
 - **Đối chiếu chéo khóa Live ↔ Demo**: Ngăn gắn nhầm khóa tiền thật vào chế độ Demo và ngược lại.
