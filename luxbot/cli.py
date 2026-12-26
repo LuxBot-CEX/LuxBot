@@ -106,8 +106,21 @@ def _mask_key(val: str, *, empty_label: str = "not set") -> str:
     return f"{s[:4]}…{s[-4:]}"
 
 
-def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
-    """Update LuxBot in-place from GitHub archive (or git pull if inside a git clone)."""
+def _read_version_from_init(init_path: Path) -> str:
+    try:
+        txt = init_path.read_text(encoding="utf-8")
+        for ln in txt.splitlines():
+            if ln.strip().startswith("__version__"):
+                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return __version__
+
+
+def self_update(
+    archive_url: str = GITHUB_ZIP_URL, *, vi: bool = False
+) -> tuple[bool, bool, str]:
+    """Update LuxBot in-place from GitHub archive. Returns (ok, changed, message)."""
     pkg_dir = Path(__file__).resolve().parent
     repo_parent = pkg_dir.parent
 
@@ -121,14 +134,30 @@ def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
                 timeout=30,
                 check=False,
             )
+            out_txt = (proc.stdout or "").strip()
             if proc.returncode == 0:
-                return True, f"Git repository updated ({proc.stdout.strip() or 'up to date'})."
-            return False, f"git pull failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                changed = "already up to date" not in out_txt.lower()
+                if not changed:
+                    msg = (
+                        f"LuxBot đã ở bản mới nhất (v{__version__}). Gõ 'luxbot' để mở."
+                        if vi
+                        else f"LuxBot is already up to date (v{__version__}). Run 'luxbot' to start."
+                    )
+                else:
+                    msg = (
+                        f"Đã cập nhật kho Git ({out_txt}). Gõ 'luxbot' để mở bản mới."
+                        if vi
+                        else f"Git repository updated ({out_txt}). Run 'luxbot' to start."
+                    )
+                return True, changed, msg
+            return False, False, f"git pull failed: {proc.stderr.strip() or out_txt}"
         except Exception as exc:
-            return False, f"git pull error: {exc}"
+            return False, False, f"git pull error: {exc}"
 
     app_dir = luxbot_home() / "app"
     target_root = repo_parent if (repo_parent / "luxbot" / "__init__.py").is_file() else app_dir
+    sha_file = target_root / ".release_sha"
+    local_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.is_file() else ""
     tmp_dir = Path(tempfile.mkdtemp(prefix="luxbot-upd-"))
     try:
         zip_path = tmp_dir / "main.zip"
@@ -138,17 +167,30 @@ def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
 
         unz = tmp_dir / "unz"
         with zipfile.ZipFile(zip_path, "r") as zf:
+            remote_sha = (zf.comment or b"").decode("ascii", errors="ignore").strip()
             for member in zf.namelist():
                 dest = (unz / member).resolve()
                 if not str(dest).startswith(str(unz.resolve())):
-                    return False, "Unsafe archive path rejected"
+                    return False, False, "Unsafe archive path rejected"
             zf.extractall(unz)
 
         roots = [p for p in unz.iterdir() if p.is_dir()]
         if not roots or not (roots[0] / "luxbot" / "__init__.py").is_file():
-            return False, "Downloaded archive does not contain luxbot package"
+            return False, False, "Downloaded archive does not contain luxbot package"
 
         src_root = roots[0]
+        new_ver = _read_version_from_init(src_root / "luxbot" / "__init__.py")
+        short_sha = remote_sha[:7] if remote_sha else ""
+        sha_tag = f" · {short_sha}" if short_sha else ""
+
+        if remote_sha and local_sha and remote_sha == local_sha and new_ver == __version__:
+            msg = (
+                f"LuxBot đã ở bản mới nhất (v{new_ver}{sha_tag}). Gõ 'luxbot' để mở."
+                if vi
+                else f"LuxBot is already up to date (v{new_ver}{sha_tag}). Run 'luxbot' to start."
+            )
+            return True, False, msg
+
         target_root.mkdir(parents=True, exist_ok=True)
         dest_pkg = target_root / "luxbot"
         staging_pkg = target_root / "luxbot.new"
@@ -166,10 +208,18 @@ def self_update(archive_url: str = GITHUB_ZIP_URL) -> tuple[bool, str]:
             src_m = src_root / meta
             if src_m.is_file():
                 shutil.copy2(src_m, target_root / meta)
+        if remote_sha:
+            sha_file.write_text(remote_sha + "\n", encoding="utf-8")
 
-        return True, f"Updated LuxBot in {target_root}. Restart `luxbot` to load the latest version."
+        ver_diff = f"v{__version__} → v{new_ver}" if new_ver != __version__ else f"v{new_ver}"
+        msg = (
+            f"Đã cập nhật LuxBot ({ver_diff}{sha_tag}). Gõ 'luxbot' để mở giao diện mới."
+            if vi
+            else f"Updated LuxBot ({ver_diff}{sha_tag}). Run 'luxbot' to launch the updated version."
+        )
+        return True, True, msg
     except Exception as exc:
-        return False, f"Update failed: {exc}"
+        return False, False, f"Update failed: {exc}"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -805,12 +855,17 @@ class LuxBotApp:
         print(render_box(pretty, title=title, width=term_width(), border_color=CYAN))
         print()
 
-    def cmd_update(self) -> None:
+    def cmd_update(self) -> bool:
+        """Run self-update; returns True if app should respawn into the new process."""
         vi = self.is_vi
-        print(f"  {DIM}{'Đang tải bản mới nhất từ GitHub…' if vi else 'Downloading latest release from GitHub…'}{RESET}")
-        ok, msg = self_update()
+        print(f"  {DIM}{'Đang kiểm tra bản mới nhất trên GitHub…' if vi else 'Checking latest release on GitHub…'}{RESET}")
+        ok, changed, msg = self_update(vi=vi)
+        if ok and changed:
+            print(f"  {GREEN}✓ {msg}{RESET}")
+            return True
         self._set_notice("ok" if ok else "err", msg)
         self.paint_dashboard(probe_live=False, clear=True)
+        return False
 
     def run_interactive(self) -> int:
         self.ensure_first_run_language()
@@ -860,7 +915,11 @@ class LuxBotApp:
             elif cmd == "/lang":
                 self.cmd_lang(rest)
             elif cmd == "/update":
-                self.cmd_update()
+                if self.cmd_update():
+                    self.stop_listeners()
+                    return subprocess.call(
+                        [sys.executable, "-m", "luxbot", "--config", str(self.config_path)]
+                    )
             else:
                 msg = (
                     f"Không nhận diện được lệnh `{cmd}`. Gõ `/` để xem danh sách lệnh."
@@ -931,12 +990,16 @@ def main(argv: list[str] | None = None) -> int:
         version=f"luxbot {__version__}",
     )
     args = parser.parse_args(argv)
+    cfg_path = Path(args.config).expanduser().resolve() if args.config else default_config_path()
     if args.update:
-        ok, msg = self_update()
-        print(msg)
+        cur_cfg = load_config(cfg_path)
+        is_vi = str(cur_cfg.get("lang") or "").strip().lower() == "vi"
+        ok, _changed, msg = self_update(vi=is_vi)
+        color = GREEN if ok else RED
+        mark = "✓" if ok else "×"
+        print(f"  {color}{mark} {msg}{RESET}")
         return 0 if ok else 1
 
-    cfg_path = Path(args.config).expanduser().resolve() if args.config else default_config_path()
     app = LuxBotApp(cfg_path)
     if args.headless:
         return app.run_headless(force_arm=bool(args.arm))
