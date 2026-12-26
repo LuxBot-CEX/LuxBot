@@ -769,7 +769,7 @@ class LuxBotApp:
 
         menu_opts: list[tuple[str, str]] = [
             ("API 1 (Chính)" if vi else "API 1 (Primary)", self._slot_menu_desc(1, slots[0])),
-            ("API 2 (Tần suất cao / Dự phòng)" if vi else "API 2 (High-frequency / Overflow)", self._slot_menu_desc(2, slots[1])),
+            ("API 2 (Tràn lệnh khi API 1 đầy)" if vi else "API 2 (Overflow when API 1 is full)", self._slot_menu_desc(2, slots[1])),
         ]
         if has_any:
             menu_opts.append(("Xóa khóa API 1 / API 2" if vi else "Remove API 1 / API 2 key", ""))

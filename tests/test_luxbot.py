@@ -318,7 +318,7 @@ class LuxBotStandaloneTests(unittest.TestCase):
             cfg_p = root / "config.json"
             cfg = load_config(cfg_p)
             cfg["armed"] = True
-            cfg["limits"]["max_positions"] = 1
+            cfg["limits"]["max_positions"] = 2
             cfg["sizing"]["capital_source"] = "fixed"
             cfg["sizing"]["equity"] = 1_000.0
             cfg["sizing"]["method"] = "risk_pct"
@@ -336,7 +336,7 @@ class LuxBotStandaloneTests(unittest.TestCase):
                 slot_exchanges={1: ex1, 2: ex2},
             )
 
-            # First entry -> routed to API 1 (least-loaded tie -> slot 1)
+            # First & second entries -> BOTH must fill API 1 first (strict primary priority)
             r1 = eng.handle_signal(
                 normalize_signal_payload(
                     {"event": "entry", "signal_id": "dual_1", "symbol": "BTCUSDT", "side": "LONG", "entry_price": 100000.0, "tp_pct": 2.0, "sl_pct": 1.0}
@@ -345,7 +345,24 @@ class LuxBotStandaloneTests(unittest.TestCase):
             self.assertTrue(r1["ok"])
             self.assertEqual(r1["slot"], 1)
 
-            # Second entry while API 1 is at max_positions=1 -> automatically overflows to API 2
+            # Duplicate BTCUSDT must NOT open on API 2 while open on API 1
+            r_dup = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_dup", "symbol": "BTCUSDT", "side": "LONG", "entry_price": 100000.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertFalse(r_dup["ok"])
+            self.assertEqual(r_dup.get("reason"), "symbol_already_open")
+
+            r1b = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_1b", "symbol": "BNBUSDT", "side": "LONG", "entry_price": 600.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertTrue(r1b["ok"])
+            self.assertEqual(r1b["slot"], 1)
+
+            # Third entry while API 1 is full (2/2) -> overflows cleanly to API 2
             r2 = eng.handle_signal(
                 normalize_signal_payload(
                     {"event": "entry", "signal_id": "dual_2", "symbol": "ETHUSDT", "side": "SHORT", "entry_price": 3000.0, "tp_pct": 2.0, "sl_pct": 1.0}
@@ -354,7 +371,15 @@ class LuxBotStandaloneTests(unittest.TestCase):
             self.assertTrue(r2["ok"])
             self.assertEqual(r2["slot"], 2)
 
-            # Third entry while both API 1 and API 2 are at max_positions=1 -> skipped cleanly
+            r2b = eng.handle_signal(
+                normalize_signal_payload(
+                    {"event": "entry", "signal_id": "dual_2b", "symbol": "ADAUSDT", "side": "LONG", "entry_price": 1.0, "tp_pct": 2.0, "sl_pct": 1.0}
+                )
+            )
+            self.assertTrue(r2b["ok"])
+            self.assertEqual(r2b["slot"], 2)
+
+            # Fifth entry while both API 1 (2/2) and API 2 (2/2) are full -> skipped cleanly
             r3 = eng.handle_signal(
                 normalize_signal_payload(
                     {"event": "entry", "signal_id": "dual_3", "symbol": "SOLUSDT", "side": "LONG", "entry_price": 200.0, "tp_pct": 2.0, "sl_pct": 1.0}

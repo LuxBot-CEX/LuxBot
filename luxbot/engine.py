@@ -259,10 +259,8 @@ class ExecutionEngine:
     def _select_slot_for_entry(
         self, symbol: str, limits_cfg: Limits
     ) -> tuple[int | None, ExchangeAPI | None, str]:
-        """Choose the least-loaded eligible API slot (API 1 / API 2) for a new entry."""
-        candidates: list[tuple[int, int, ExchangeAPI]] = []
-        saw_dup_sym = False
-        saw_full = False
+        """Fill API 1 first up to max_positions; overflow to API 2 only when API 1 is full."""
+        candidates: list[tuple[int, ExchangeAPI]] = []
 
         with self._lock:
             local_by_slot: dict[int, list[str]] = {n: [] for n in self.slot_exchanges}
@@ -271,6 +269,8 @@ class ExecutionEngine:
                 if sn in local_by_slot:
                     local_by_slot[sn].append(sym)
 
+        slot_counts: dict[int, int] = {}
+        all_open_syms: set[str] = set()
         for slot_n in sorted(self.slot_exchanges):
             exch = self.slot_exchanges[slot_n]
             snap_fn = getattr(exch, "open_position_snapshot", None)
@@ -284,21 +284,24 @@ class ExecutionEngine:
                 open_syms = set(local_by_slot.get(slot_n) or [])
                 open_count = len(open_syms)
 
-            if symbol in open_syms:
-                saw_dup_sym = True
+            all_open_syms.update(open_syms)
+            slot_counts[slot_n] = open_count
+
+        # Never open the same symbol simultaneously across API 1 and API 2
+        if symbol in all_open_syms:
+            return None, None, "symbol_already_open"
+
+        for slot_n in sorted(self.slot_exchanges):
+            exch = self.slot_exchanges[slot_n]
+            if limits_cfg.max_positions > 0 and slot_counts[slot_n] >= limits_cfg.max_positions:
                 continue
-            if limits_cfg.max_positions > 0 and open_count >= limits_cfg.max_positions:
-                saw_full = True
-                continue
-            candidates.append((open_count, slot_n, exch))
+            candidates.append((slot_n, exch))
 
         if not candidates:
-            if saw_dup_sym and not saw_full:
-                return None, None, "symbol_already_open"
             return None, None, "max_positions_reached"
 
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        _cnt, chosen_n, chosen_exch = candidates[0]
+        # Strict slot priority: API 1 first, overflow to API 2 only when API 1 reaches max_positions
+        chosen_n, chosen_exch = candidates[0]
         return chosen_n, chosen_exch, ""
 
     def dry_run_signal(self, raw_payload: Any) -> dict[str, Any]:
