@@ -1,14 +1,42 @@
 # LuxBot
 
+[![CI](https://github.com/LuxBot-CEX/LuxBot/actions/workflows/ci.yml/badge.svg)](https://github.com/LuxBot-CEX/LuxBot/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-emerald.svg)](LICENSE)
+
 **Open-source local CEX Futures execution client for generic JSON webhooks and signal streams (Binance Futures USDT-M Live & Demo).**
 
-> **Zero external dependencies · 100% local API-key self-custody · SL-First execution invariant · `LIMIT IOC` entry slippage guard**
+> **Zero external dependencies · 1-command install · 100% local API-key self-custody · SL-First execution invariant · `LIMIT IOC` entry slippage guard**
 
 [English](#english) · [Tiếng Việt](#tiếng-việt)
 
 ---
 
 ## English
+
+### 1-Command Quick Install
+
+Requires **Python 3.10+** (pure Python standard library — no `git` or external packages required).
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/LuxBot-CEX/LuxBot/main/install.ps1 | iex
+```
+
+**macOS & Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LuxBot-CEX/LuxBot/main/install.sh | sh
+```
+
+Then start LuxBot anywhere by typing:
+
+```bash
+luxbot
+```
+
+*(Alternative via `pip` or source clone: `pip install https://github.com/LuxBot-CEX/LuxBot/archive/refs/heads/main.zip` or `git clone https://github.com/LuxBot-CEX/LuxBot.git && cd LuxBot && python -m luxbot`)*
 
 ### Overview
 
@@ -25,23 +53,6 @@
   - **SL-First Order Invariant**: Places exchange-native `STOP_MARKET` (`closePosition=true` via `/fapi/v1/algoOrder`) **before** `TAKE_PROFIT_MARKET`. Handles `-2021` (`Order would immediately trigger`) with an instant reduce-only Market cut, and immediately flattens + disarms if Stop-Loss placement fails.
   - **Circuit Breaker & Session Stops**: Automatically disarms after 3 consecutive exchange entry rejections or when session profit/loss thresholds are hit.
 
-### Quick Start
-
-Requires **Python 3.10+** (uses only the Python standard library — no third-party packages needed).
-
-```bash
-git clone https://github.com/LuxBot-CEX/LuxBot.git
-cd LuxBot
-pip install -e .
-luxbot
-```
-
-Or run directly without installing:
-
-```bash
-python -m luxbot
-```
-
 ### Interactive `/` Commands
 
 Type `/` inside the terminal prompt to reveal the interactive command palette:
@@ -56,6 +67,8 @@ Type `/` inside the terminal prompt to reveal the interactive command palette:
 | `/test` | Dry-run a JSON signal against current sizing and symbol filters without sending an order |
 | `/status` | Refresh exchange balances, open positions, and listener states |
 | `/logs` | View recent execution log lines |
+| `/lang` | Switch interface language (`English` / `Tiếng Việt`) |
+| `/update` | Update LuxBot in-place from GitHub (`luxbot --update`) |
 | `/quit` | Stop listeners and exit |
 
 For headless VPS / `systemd` operation:
@@ -117,29 +130,40 @@ curl -X POST http://127.0.0.1:8788/webhook \
 
 ## Tiếng Việt
 
-### Giới thiệu
+### Cài đặt nhanh bằng 1 lệnh
+
+Yêu cầu máy có sẵn **Python 3.10 trở lên** (không cần `git`, không cần cài thư viện ngoài).
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/LuxBot-CEX/LuxBot/main/install.ps1 | iex
+```
+
+**macOS & Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LuxBot-CEX/LuxBot/main/install.sh | sh
+```
+
+Cài xong chỉ cần gõ:
+
+```bash
+luxbot
+```
+
+*(Gõ `/lang` bên trong LuxBot để chuyển toàn bộ giao diện sang Tiếng Việt, hoặc gõ `/update` / `luxbot --update` khi cần cập nhật bản mới.)*
+
+### Giới thiệu & Cơ chế an toàn
 
 **LuxBot** là trình thực thi lệnh Futures mã nguồn mở chạy **100% cục bộ** trên máy cá nhân hoặc VPS của bạn (Windows, macOS, Linux). LuxBot độc lập hoàn toàn với mọi nền tảng phát tín hiệu: nhận gói JSON tiêu chuẩn qua **luồng SSE / WebSocket** hoặc **Local HTTP Webhook** và tự động tính khối lượng, kiểm soát trượt giá, đặt lệnh kèm bảo vệ **SL-First** trực tiếp lên **Binance Futures USDT-M (Sàn thật & Demo)**.
 
 - **Tự quản khóa API 100% trên máy cục bộ**: Khóa API Binance chỉ lưu tại `~/.luxbot/config.json` (khóa quyền đọc `0600` trên Linux/macOS và NTFS ACL trên Windows). Không tài khoản đám mây, không máy chủ trung gian, không thu thập dữ liệu.
-- **Cơ chế an toàn thực chiến**:
-  - **Đối chiếu chéo khóa Live ↔ Demo**: Ngăn gắn nhầm khóa tiền thật vào chế độ Demo và ngược lại.
-  - **Tính khối lượng theo rủi ro chạm SL**: Tính số hợp đồng dựa trên mức chấp nhận lỗ tại SL (`% vốn` hoặc `USDT cố định`) từ Số dư khả dụng thực tế (`%`) hoặc Vốn cố định, tự làm tròn chuẩn `LOT_SIZE`, `PRICE_FILTER`, `MIN_NOTIONAL`.
-  - **Chống trượt giá đầu vào (`LIMIT IOC`)**: Tự hủy lệnh nếu giá khớp lệch vượt quá `max_slippage_pct` so với giá tín hiệu.
-  - **Nguyên tắc SL-First**: Luôn đặt `STOP_MARKET` (`closePosition=true`) **trước** `TAKE_PROFIT_MARKET`. Nếu giá sàn đã xuyên qua mức SL ngay tích tắc vào lệnh (`-2021`), tự cắt Market `reduce-only` tức thì; nếu đặt SL thất bại sau các lượt thử lại, lập tức đóng khẩn cấp vị thế và tự ngắt chế độ đặt lệnh (`/disarm`).
-  - **Cầu chì bảo vệ**: Tự ngắt đặt lệnh nếu sàn từ chối 3 lệnh liên tiếp hoặc chạm ngưỡng dừng lời/lỗ phiên.
-
-### Cài đặt & Khởi chạy
-
-Yêu cầu **Python 3.10 trở lên** (không cần cài thêm bất kỳ thư viện ngoài nào):
-
-```bash
-git clone https://github.com/LuxBot-CEX/LuxBot.git
-cd LuxBot
-python -m luxbot
-```
-
-Gõ phím `/` ngay tại dấu nhắc `luxbot>` để mở bảng lệnh cấu hình nhanh (`/api`, `/source`, `/position`, `/arm`, `/disarm`, `/test`, `/status`, `/logs`, `/quit`).
+- **Đối chiếu chéo khóa Live ↔ Demo**: Ngăn gắn nhầm khóa tiền thật vào chế độ Demo và ngược lại.
+- **Tính khối lượng theo rủi ro chạm SL**: Tính số hợp đồng dựa trên mức chấp nhận lỗ tại SL (`% vốn` hoặc `USDT cố định`) từ Số dư khả dụng thực tế (`%`) hoặc Vốn cố định, tự làm tròn chuẩn `LOT_SIZE`, `PRICE_FILTER`, `MIN_NOTIONAL`.
+- **Chống trượt giá đầu vào (`LIMIT IOC`)**: Tự hủy lệnh nếu giá khớp lệch vượt quá `max_slippage_pct` so với giá tín hiệu.
+- **Nguyên tắc SL-First**: Luôn đặt `STOP_MARKET` (`closePosition=true`) **trước** `TAKE_PROFIT_MARKET`. Nếu giá sàn đã xuyên qua mức SL ngay tích tắc vào lệnh (`-2021`), tự cắt Market `reduce-only` tức thì; nếu đặt SL thất bại sau các lượt thử lại, lập tức đóng khẩn cấp vị thế và tự ngắt chế độ đặt lệnh (`/disarm`).
+- **Cầu chì bảo vệ**: Tự ngắt đặt lệnh nếu sàn từ chối 3 lệnh liên tiếp hoặc chạm ngưỡng dừng lời/lỗ phiên.
 
 ---
 

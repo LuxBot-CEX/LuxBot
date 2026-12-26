@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify CLI version
+        run: python -m luxbot --version
+
+      - name: Run unit & integration tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Test 1-command installer (Unix)
+        if: runner.os != 'Windows'
+        env:
+          LUXBOT_NO_PATH: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/lb-home" "$RUNNER_TEMP/lb-bin"
+          tar -czf "$RUNNER_TEMP/local.tar.gz" --transform 's,^,LuxBot-main/,' luxbot README.md LICENSE SECURITY.md pyproject.toml config.example.json 2>/dev/null || \
+          python -c "import tarfile, pathlib; tf=tarfile.open(r'$RUNNER_TEMP/local.tar.gz','w:gz'); [tf.add(p, arcname='LuxBot-main/'+p.as_posix()) for p in [pathlib.Path('README.md'), pathlib.Path('LICENSE'), *pathlib.Path('luxbot').rglob('*.py')]]; tf.close()"
+          LUXBOT_HOME="$RUNNER_TEMP/lb-home" LUXBOT_BIN_DIR="$RUNNER_TEMP/lb-bin" LUXBOT_ARCHIVE_URL="file://$RUNNER_TEMP/local.tar.gz" sh ./install.sh
+          "$RUNNER_TEMP/lb-bin/luxbot" --version
+
+      - name: Test 1-command installer (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          LUXBOT_NO_PATH: "1"
+        run: |
+          $tmpZip = Join-Path $env:RUNNER_TEMP "local.zip"
+          $stage = Join-Path $env:RUNNER_TEMP "stage\LuxBot-main"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path luxbot -Destination (Join-Path $stage "luxbot") -Recurse -Force
+          Copy-Item -Path README.md, LICENSE, SECURITY.md, pyproject.toml, config.example.json -Destination $stage -Force
+          Compress-Archive -Path $stage -DestinationPath $tmpZip -Force
+          $env:LUXBOT_HOME = Join-Path $env:RUNNER_TEMP "lb-win-home"
+          $env:LUXBOT_ARCHIVE_URL = ([System.Uri]$tmpZip).AbsoluteUri
+          & .\install.ps1
+          & (Join-Path $env:LUXBOT_HOME "bin\luxbot.cmd") --version
