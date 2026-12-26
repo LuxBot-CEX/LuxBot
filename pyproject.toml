@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "luxbot"
-version = "1.0.4"
+version = "1.0.5"
 description = "Open-source local CEX Futures execution client for generic JSON webhooks and signal streams (Binance Futures USDT-M Live & Demo)."
 readme = "README.md"
 license = { text = "MIT" }

@@ -3,7 +3,6 @@ from __future__ import annotations
 """Interactive 2-column TUI/CLI, first-run onboarding, self-updater, and headless runner for LuxBot."""
 
 import argparse
-import getpass
 import json
 import shutil
 import signal
@@ -25,7 +24,7 @@ from luxbot.exchange import (
     venue_label,
     verify_key_against_venues,
 )
-from luxbot.keys import read_line
+from luxbot.keys import read_line, read_secret
 from luxbot.paths import default_config_path, load_config, luxbot_home, save_config
 from luxbot.signals import LocalWebhookServer, SignalStreamClient
 from luxbot.sizing import (
@@ -735,7 +734,7 @@ class LuxBotApp:
             self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
             self.paint_dashboard(probe_live=False, clear=True)
             return
-        api_secret = getpass.getpass("  API Secret (ẩn khi gõ): " if vi else "  API Secret (hidden): ").strip()
+        api_secret = read_secret("  API Secret (dán Ctrl+V · hiện •••): " if vi else "  API Secret (Ctrl+V · masked •••): ").strip()
         if not api_secret:
             self._set_notice("warn", "Đã hủy cài đặt API." if vi else "API setup canceled.")
             self.paint_dashboard(probe_live=False, clear=True)
@@ -815,10 +814,10 @@ class LuxBotApp:
                 str(src.get("stream_url") or ""),
             )
             masked_tok = _mask_key(str(src.get("stream_api_key") or ""), empty_label="chưa cài" if vi else "not set")
-            new_tok = getpass.getpass(
-                f"  API Key / Bearer Token (ẩn, Enter để giữ [{masked_tok}]): "
+            new_tok = read_secret(
+                f"  API Key / Bearer Token (Enter giữ [{masked_tok}]): "
                 if vi
-                else f"  API Key / Bearer Token (hidden, Enter to keep [{masked_tok}]): "
+                else f"  API Key / Bearer Token (Enter to keep [{masked_tok}]): "
             ).strip()
             if new_tok:
                 src["stream_api_key"] = new_tok
@@ -836,10 +835,10 @@ class LuxBotApp:
             except ValueError:
                 src["webhook_port"] = 8788
             masked_wh = _mask_key(str(src.get("webhook_secret") or ""), empty_label="không khóa" if vi else "none")
-            wh_sec = getpass.getpass(
-                f"  Secret xác thực HMAC/Bearer (ẩn, Enter giữ [{masked_wh}], '-' để bỏ): "
+            wh_sec = read_secret(
+                f"  Secret HMAC/Bearer (Enter giữ [{masked_wh}], '-' để bỏ): "
                 if vi
-                else f"  Webhook HMAC/Bearer Secret (hidden, Enter to keep [{masked_wh}], '-' to clear): "
+                else f"  Webhook HMAC/Bearer Secret (Enter to keep [{masked_wh}], '-' to clear): "
             ).strip()
             if wh_sec == "-":
                 src["webhook_secret"] = ""

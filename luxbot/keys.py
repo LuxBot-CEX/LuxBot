@@ -344,6 +344,195 @@ def _read_windows(
         pal._set_open(False)
 
 
+def _read_win32_clipboard() -> str:
+    """Read UTF-16 text from Windows clipboard when legacy console sends Ctrl+V (0x16)."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+
+        CF_UNICODETEXT = 13
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        if not user32.OpenClipboard(0):
+            return ""
+        try:
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                text = ctypes.wstring_at(ptr)
+                return str(text or "")
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return ""
+
+
+def format_secret_mask(length: int, *, max_dots: int = 36) -> str:
+    """Visual mask with character count so user immediately sees paste succeeded."""
+    n = max(0, int(length))
+    if n == 0:
+        return ""
+    dots = ("•" * min(n, max_dots)) + ("…" if n > max_dots else "")
+    return f"{dots}  ({n})"
+
+
+def _paint_secret_line(prompt: str, length: int) -> None:
+    mask = format_secret_mask(length)
+    sys.stdout.write(f"\r\033[2K{prompt}{mask}")
+    sys.stdout.flush()
+
+
+def read_secret(prompt: str = "") -> str:
+    """Read a secret string interactively while displaying masked bullets + length.
+
+    Supports Ctrl+V / right-click paste, Backspace, Ctrl+U (clear line), and Esc (cancel).
+    """
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        import getpass
+
+        return getpass.getpass(prompt).strip()
+
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            import ctypes
+            import ctypes.wintypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = ctypes.wintypes.HANDLE(kernel32.GetStdHandle(-11))
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        buf: list[str] = []
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return "".join(buf).strip()
+            if ch == "\x03":
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                raise KeyboardInterrupt
+            if ch == "\x1b":  # Esc -> cancel
+                buf.clear()
+                _paint_secret_line(prompt, 0)
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return ""
+            if ch == "\x15":  # Ctrl+U -> clear input
+                buf.clear()
+                _paint_secret_line(prompt, 0)
+                continue
+            if ch == "\x16":  # Ctrl+V in legacy conhost -> read Win32 clipboard
+                pasted = _read_win32_clipboard().replace("\r", "").replace("\n", "")
+                if pasted:
+                    buf.extend(c for c in pasted if c.isprintable())
+                    _paint_secret_line(prompt, len(buf))
+                continue
+            if ch == "\x08":  # Backspace
+                if buf:
+                    buf.pop()
+                    _paint_secret_line(prompt, len(buf))
+                continue
+            if ch.isprintable():
+                buf.append(ch)
+                # Drain buffered paste characters before repainting for instant paste feel
+                while msvcrt.kbhit():
+                    nxt = msvcrt.getwch()
+                    if nxt in ("\r", "\n"):
+                        _paint_secret_line(prompt, len(buf))
+                        sys.stdout.write("\r\n")
+                        sys.stdout.flush()
+                        return "".join(buf).strip()
+                    if nxt in ("\x00", "\xe0"):
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                        continue
+                    if nxt.isprintable():
+                        buf.append(nxt)
+                _paint_secret_line(prompt, len(buf))
+    else:
+        import select
+        import termios
+        import tty
+
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        buf_u: list[str] = []
+        try:
+            tty.setraw(fd)
+            while True:
+                r, _, _ = select.select([fd], [], [], None)
+                if not r:
+                    continue
+                ch_b = os.read(fd, 1)
+                if not ch_b:
+                    return "".join(buf_u).strip()
+                if ch_b in (b"\r", b"\n"):
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    return "".join(buf_u).strip()
+                if ch_b == b"\x03":
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    raise KeyboardInterrupt
+                if ch_b == b"\x04":
+                    sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+                    raise EOFError
+                if ch_b == b"\x15":  # Ctrl+U
+                    buf_u.clear()
+                    _paint_secret_line(prompt, 0)
+                    continue
+                if ch_b == b"\x1b":
+                    # Consume escape sequence (e.g. bracketed paste \x1b[200~ / \x1b[201~)
+                    seq = b""
+                    while select.select([fd], [], [], 0.02)[0]:
+                        seq += os.read(fd, 1)
+                        if seq.endswith(b"~") or len(seq) >= 6:
+                            break
+                    if not seq:  # Bare Esc -> cancel
+                        buf_u.clear()
+                        _paint_secret_line(prompt, 0)
+                        sys.stdout.write("\r\n")
+                        sys.stdout.flush()
+                        return ""
+                    continue
+                if ch_b in (b"\x7f", b"\x08"):
+                    if buf_u:
+                        buf_u.pop()
+                        _paint_secret_line(prompt, len(buf_u))
+                    continue
+                if 32 <= ch_b[0] < 127:
+                    buf_u.append(ch_b.decode("ascii"))
+                    _paint_secret_line(prompt, len(buf_u))
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 def read_line(
     prompt: str = "",
     *,

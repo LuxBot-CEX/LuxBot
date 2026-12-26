@@ -301,13 +301,16 @@ class LuxBotStandaloneTests(unittest.TestCase):
 
     def test_slash_palette_live_filter(self) -> None:
         from luxbot.cli import SLASH_COMMANDS_VI
-        from luxbot.keys import filter_slash_items
+        from luxbot.keys import filter_slash_items, format_secret_mask
 
         self.assertEqual(len(filter_slash_items(SLASH_COMMANDS_VI, "/")), len(SLASH_COMMANDS_VI))
         self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/p")], ["/position"])
         self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/a")], ["/api", "/arm"])
         self.assertEqual([c for c, _ in filter_slash_items(SLASH_COMMANDS_VI, "/so")], ["/source"])
         self.assertEqual(filter_slash_items(SLASH_COMMANDS_VI, "/lang vi"), [])
+        self.assertEqual(format_secret_mask(0), "")
+        self.assertEqual(format_secret_mask(5), "•••••  (5)")
+        self.assertTrue(format_secret_mask(64).endswith("…  (64)"))
 
 
 if __name__ == "__main__":
