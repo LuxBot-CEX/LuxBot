@@ -6,7 +6,8 @@ import re
 import shutil
 import sys
 import unicodedata
-from typing import Sequence
+from contextlib import contextmanager
+from typing import Iterator, Sequence
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -43,8 +44,24 @@ def enable_vt_mode() -> None:
 
 def clear_screen() -> None:
     if sys.stdout.isatty():
-        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.write("\033[2J\033[3J\033[H")
         sys.stdout.flush()
+
+
+@contextmanager
+def alt_screen() -> Iterator[None]:
+    """Run interactive TUI inside an isolated alternate screen buffer (no terminal scrollback bleed)."""
+    use_alt = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    if use_alt:
+        enable_vt_mode()
+        sys.stdout.write("\033[?1049h\033[2J\033[H")
+        sys.stdout.flush()
+    try:
+        yield
+    finally:
+        if use_alt:
+            sys.stdout.write("\033[?1049l")
+            sys.stdout.flush()
 
 
 def term_width(*, min_w: int = 66, max_w: int = 92) -> int:

@@ -47,6 +47,7 @@ from luxbot.ui import (
     RESET,
     WHITE,
     YELLOW,
+    alt_screen,
     clear_screen,
     enable_vt_mode,
     pick_option,
@@ -230,6 +231,7 @@ class LuxBotApp:
         self.data_dir = config_path.parent
         self.cfg = load_config(config_path)
         self._print_lock = threading.Lock()
+        self._suppress_async_print = False
         self._notice: tuple[str, str] | None = None  # (kind: ok|warn|err, text)
         self.engine = ExecutionEngine(
             self.cfg,
@@ -255,6 +257,8 @@ class LuxBotApp:
         return render_box(rows, title=title, width=w, border_color=CYAN)
 
     def _async_log(self, line: str) -> None:
+        if self._suppress_async_print:
+            return
         with self._print_lock:
             sys.stdout.write(f"\r\033[2K  {DIM}{line}{RESET}\n")
             sys.stdout.flush()
@@ -868,67 +872,78 @@ class LuxBotApp:
         return False
 
     def run_interactive(self) -> int:
-        self.ensure_first_run_language()
-        self.start_listeners()
-        self.paint_dashboard(probe_live=True, clear=True)
-        while True:
+        respawn = False
+        with alt_screen():
+            self.ensure_first_run_language()
+            self._suppress_async_print = True
             try:
-                line = read_line(f"  {BRIGHT_CYAN}{BOLD}luxbot{RESET} {GRAY}❯{RESET} ", on_slash=self._slash_palette)
-            except (KeyboardInterrupt, EOFError):
-                print()
-                break
-            if not line:
-                continue
-            parts = line.split(None, 1)
-            cmd = parts[0].lower()
-            rest = parts[1] if len(parts) > 1 else ""
+                self.start_listeners()
+            finally:
+                self._suppress_async_print = False
+            self.paint_dashboard(probe_live=True, clear=True)
+            while True:
+                try:
+                    line = read_line(f"  {BRIGHT_CYAN}{BOLD}luxbot{RESET} {GRAY}❯{RESET} ", on_slash=self._slash_palette)
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    break
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                cmd = parts[0].lower()
+                rest = parts[1] if len(parts) > 1 else ""
 
-            if cmd in ("/quit", "/exit", "quit", "exit"):
-                break
-            elif cmd in ("/help", "help", "/"):
-                print()
-                print(self._slash_palette())
-                print()
-            elif cmd == "/api":
-                self.cmd_api()
-            elif cmd == "/source":
-                self.cmd_source()
-            elif cmd in ("/position", "/risk", "/sizing"):
-                self.cmd_position()
-            elif cmd == "/arm":
-                self.cmd_arm()
-            elif cmd == "/disarm":
-                self.engine.disarm("user /disarm command")
-                self._set_notice("warn", "Đã tạm dừng đặt lệnh (vẫn giữ lắng nghe tín hiệu)." if self.is_vi else "Order execution DISARMED.")
-                self.paint_dashboard(probe_live=False, clear=True)
-            elif cmd == "/test":
-                self.cmd_test(rest)
-            elif cmd == "/status":
-                self.paint_dashboard(probe_live=True, clear=True)
-            elif cmd == "/logs":
-                rows = self.engine.recent_logs(30) or [
-                    "Chưa có nhật ký hoạt động nào." if self.is_vi else "No activity logs yet."
-                ]
-                print()
-                print(render_box(rows, title="Nhật ký hoạt động" if self.is_vi else "Activity Logs", width=term_width(), border_color=GRAY))
-                print()
-            elif cmd == "/lang":
-                self.cmd_lang(rest)
-            elif cmd == "/update":
-                if self.cmd_update():
-                    self.stop_listeners()
-                    return subprocess.call(
-                        [sys.executable, "-m", "luxbot", "--config", str(self.config_path)]
+                if cmd in ("/quit", "/exit", "quit", "exit"):
+                    break
+                elif cmd in ("/help", "help", "/"):
+                    self.paint_dashboard(probe_live=False, clear=True)
+                    print(self._slash_palette())
+                    print()
+                elif cmd == "/api":
+                    self.cmd_api()
+                elif cmd == "/source":
+                    self.cmd_source()
+                elif cmd in ("/position", "/risk", "/sizing"):
+                    self.cmd_position()
+                elif cmd == "/arm":
+                    self.cmd_arm()
+                elif cmd == "/disarm":
+                    self.engine.disarm("user /disarm command")
+                    self._set_notice("warn", "Đã tạm dừng đặt lệnh (vẫn giữ lắng nghe tín hiệu)." if self.is_vi else "Order execution DISARMED.")
+                    self.paint_dashboard(probe_live=False, clear=True)
+                elif cmd == "/test":
+                    self.paint_dashboard(probe_live=False, clear=True)
+                    self.cmd_test(rest)
+                elif cmd == "/status":
+                    self.paint_dashboard(probe_live=True, clear=True)
+                elif cmd == "/logs":
+                    rows = self.engine.recent_logs(25) or [
+                        "Chưa có nhật ký hoạt động nào." if self.is_vi else "No activity logs yet."
+                    ]
+                    clear_screen()
+                    print()
+                    print(render_box(rows, title="Nhật ký hoạt động" if self.is_vi else "Activity Logs", width=term_width(), border_color=CYAN))
+                    print(f"\n  {DIM}{'Gõ /status để quay lại màn hình chính, hoặc gõ / để mở bảng lệnh.' if self.is_vi else 'Type /status to return to dashboard, or / for commands.'}{RESET}\n")
+                elif cmd == "/lang":
+                    self.cmd_lang(rest)
+                elif cmd == "/update":
+                    if self.cmd_update():
+                        respawn = True
+                        break
+                else:
+                    msg = (
+                        f"Không nhận diện được lệnh `{cmd}`. Gõ `/` để xem danh sách lệnh."
+                        if self.is_vi
+                        else f"Unknown command `{cmd}`. Type `/` to view available commands."
                     )
-            else:
-                msg = (
-                    f"Không nhận diện được lệnh `{cmd}`. Gõ `/` để xem danh sách lệnh."
-                    if self.is_vi
-                    else f"Unknown command `{cmd}`. Type `/` to view available commands."
-                )
-                print(f"  {YELLOW}! {msg}{RESET}")
+                    print(f"  {YELLOW}! {msg}{RESET}")
 
-        self.stop_listeners()
+            self.stop_listeners()
+
+        if respawn:
+            return subprocess.call(
+                [sys.executable, "-m", "luxbot", "--config", str(self.config_path)]
+            )
         return 0
 
     def run_headless(self, *, force_arm: bool = False) -> int:
